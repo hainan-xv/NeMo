@@ -33,7 +33,14 @@ MAX_UTTS="${MAX_UTTS:-0}"
 # distilled timestamps a units mismatch rather than a better alignment.
 CHUNK="${CHUNK:-14}"
 
-MOUNTS="--container-mounts=${CODE}:/code,${P}:${P},${DFW}:${DFW},/lustre/fsw/portfolios/llmservice:/lustre/fsw/portfolios/llmservice"
+# Mounts copied from dfw_cmp_script.sh. The manifests live under
+# /lustre/fsw/portfolios/nemotron/USERS/heh, which is NOT under the project tree
+# -- without NEMO_USERS the loader reports "No such file" for a manifest that is
+# plainly on disk, which is how the first smoke run failed. DATA_ROOT carries the
+# audio tars, on the llmservice portfolio.
+NEMO_USERS=/lustre/fsw/portfolios/nemotron/users
+DATA_ROOT=/lustre/fsw/portfolios/llmservice/projects/llmservice_nemo_speechlm
+MOUNTS="--container-mounts=${CODE}:/code,${P}:${P},${DFW}:${DFW},${DATA_ROOT}:${DATA_ROOT},${NEMO_USERS}:${NEMO_USERS}"
 read -r -d '' cmd <<CMDEOF || true
 export PYTHONPATH="/code/.:\${PYTHONPATH}" \
 && cd /code \
