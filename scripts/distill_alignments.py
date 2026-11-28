@@ -127,6 +127,9 @@ def main():
     ap.add_argument("--out", required=True, help="sidecar JSONL of distilled alignments")
     ap.add_argument("--chunk", type=int, default=14)
     ap.add_argument("--frame", type=float, default=0.08)
+    ap.add_argument(
+        "--delay", type=int, default=3, help="num_delay_frames the SCRIPT dataset applies; must match its config"
+    )
     ap.add_argument("--batch-duration", type=float, default=200.0)
     ap.add_argument("--max-utts", type=int, default=0, help="0 = all; >0 for a smoke run")
     ap.add_argument("--device", default="cuda:0")
@@ -216,11 +219,23 @@ def _distil_one(m, cut, blank_id, a, dev):
     out, moved = [], 0
     for w, u in enumerate(last):
         t_model = int(torch.argmax(post[:, u]))
-        # Re-express as a timestamp the SCRIPT dataset will floor back to t_model
-        # under its own convention; mid-chunk so rounding cannot flip it.
-        end_t = (t_model * a.chunk + a.chunk * 0.5) * a.frame
         src = al[w]
-        moved += int(abs(end_t - float(src["end_time"])) > a.chunk * a.frame * 0.5)
+        # Which chunk does the ALIGNER's timestamp already imply, under the same
+        # convention the SCRIPT dataset applies (end_time + delay, floored)?
+        t_align = int((float(src["end_time"]) / a.frame + a.delay) // a.chunk)
+        t_align = max(0, min(T - 1, t_align))
+        if t_model == t_align:
+            # AGREEMENT: keep the aligner's exact timestamp. Snapping it to the
+            # chunk centre would quantise every word to chunk resolution, so the
+            # distilled and control manifests would differ almost everywhere and
+            # a result could be quantisation rather than alignment quality. The
+            # two manifests must differ ONLY where the model disagrees.
+            end_t = float(src["end_time"])
+        else:
+            # DISAGREEMENT: re-express as a timestamp the dataset floors back to
+            # t_model. Chunk centre, so rounding cannot flip it to a neighbour.
+            end_t = (t_model * a.chunk + a.chunk * 0.5 - a.delay) * a.frame
+            moved += 1
         out.append({"text": src["text"], "start_time": float(src["start_time"]), "end_time": round(end_t, 4)})
     return {"key": _key(cut), "alignments": out, "_moved": moved}
 

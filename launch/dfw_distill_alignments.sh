@@ -32,6 +32,9 @@ MAX_UTTS="${MAX_UTTS:-0}"
 # chunk 14 and delay are this arm's OWN geometry; using any other would make the
 # distilled timestamps a units mismatch rather than a better alignment.
 CHUNK="${CHUNK:-14}"
+# Must match the SCRIPT arms' forced_alignment.num_delay_frames, or "agreement"
+# would be computed under a different convention than training uses.
+DELAY="${DELAY:-3}"
 
 # Mounts copied from dfw_cmp_script.sh. The manifests live under
 # /lustre/fsw/portfolios/nemotron/USERS/heh, which is NOT under the project tree
@@ -47,7 +50,7 @@ export PYTHONPATH="/code/.:\${PYTHONPATH}" \
 && mkdir -p \$(dirname ${OUT}) \
 && python /code/scripts/distill_alignments.py \
     --nemo ${NEMO} --input-cfg ${CFG} --out ${OUT} \
-    --chunk ${CHUNK} --max-utts ${MAX_UTTS} --device cuda:0
+    --chunk ${CHUNK} --delay ${DELAY} --max-utts ${MAX_UTTS} --device cuda:0
 CMDEOF
 
 srun --container-image="$CONTAINER" $MOUNTS bash -c "${cmd}"
