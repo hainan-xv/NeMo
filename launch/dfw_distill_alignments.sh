@@ -1,0 +1,46 @@
+#!/bin/bash
+#SBATCH -A nemotron_speechprod_asr
+#SBATCH -J nemotron_speechprod_asr:distill-align
+#SBATCH -p batch
+#SBATCH -N 1
+#SBATCH --gpus-per-node=8
+#SBATCH -t 04:00:00
+#SBATCH --time-min 00:30:00
+#SBATCH --exclusive
+#SBATCH --mem=0
+#SBATCH --ntasks-per-node=1
+#SBATCH --output=slurm_out/%x=%j --error=slurm_out/%x=%j
+#SBATCH --exclude=pool0-00407,pool0-01815
+# ============================================================================
+# Distil word->chunk alignments from cmp_chat_rnnt1k's RNN-T posteriors over the
+# 2,302-hour controlled subset.
+#
+# Writes a SIDECAR JSONL, never touching the shared manifests every other arm
+# reads. MAX_UTTS>0 makes this a smoke run.
+# ============================================================================
+set -euo pipefail
+mkdir -p slurm_out
+DFW=/lustre/fsw/portfolios/nemotron/projects/nemotron_speechprod_asr
+P="${DFW}/hainanx"
+CODE="${P}/NeMo_SCRIPT_cc"
+CONTAINER="${CONTAINER:-${DFW}/users/heh/containers/nemo-26.02-streaming-speechlm.sqsh}"
+
+NEMO="${NEMO:-${P}/results/SpeechlmCmp/cmp_chat_rnnt1k_lb/averaged/top5-averaged.nemo}"
+CFG="${CFG:-${P}/distill/cfg/subset_orig.yaml}"
+OUT="${OUT:-${P}/distill/distilled_alignments.jsonl}"
+MAX_UTTS="${MAX_UTTS:-0}"
+# chunk 14 and delay are this arm's OWN geometry; using any other would make the
+# distilled timestamps a units mismatch rather than a better alignment.
+CHUNK="${CHUNK:-14}"
+
+MOUNTS="--container-mounts=${CODE}:/code,${P}:${P},${DFW}:${DFW},/lustre/fsw/portfolios/llmservice:/lustre/fsw/portfolios/llmservice"
+read -r -d '' cmd <<CMDEOF || true
+export PYTHONPATH="/code/.:\${PYTHONPATH}" \
+&& cd /code \
+&& mkdir -p \$(dirname ${OUT}) \
+&& python /code/scripts/distill_alignments.py \
+    --nemo ${NEMO} --input-cfg ${CFG} --out ${OUT} \
+    --chunk ${CHUNK} --max-utts ${MAX_UTTS} --device cuda:0
+CMDEOF
+
+srun --container-image="$CONTAINER" $MOUNTS bash -c "${cmd}"
