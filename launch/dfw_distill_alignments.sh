@@ -44,13 +44,23 @@ DELAY="${DELAY:-3}"
 NEMO_USERS=/lustre/fsw/portfolios/nemotron/users
 DATA_ROOT=/lustre/fsw/portfolios/llmservice/projects/llmservice_nemo_speechlm
 MOUNTS="--container-mounts=${CODE}:/code,${P}:${P},${DFW}:${DFW},${DATA_ROOT}:${DATA_ROOT},${NEMO_USERS}:${NEMO_USERS}"
+# One process per GPU; each writes its own .part and they are concatenated.
+NSHARD="${NSHARD:-8}"
 read -r -d '' cmd <<CMDEOF || true
 export PYTHONPATH="/code/.:\${PYTHONPATH}" \
+&& NSHARD=${NSHARD} \
 && cd /code \
 && mkdir -p \$(dirname ${OUT}) \
-&& python /code/scripts/distill_alignments.py \
-    --nemo ${NEMO} --input-cfg ${CFG} --out ${OUT} \
-    --chunk ${CHUNK} --delay ${DELAY} --max-utts ${MAX_UTTS} --device cuda:0
+&& for g in \$(seq 0 \$((NSHARD-1))); do \
+     CUDA_VISIBLE_DEVICES=\$g python /code/scripts/distill_alignments.py \
+       --nemo ${NEMO} --input-cfg ${CFG} --out ${OUT}.part\$g \
+       --chunk ${CHUNK} --delay ${DELAY} --max-utts ${MAX_UTTS} \
+       --num-shards \$NSHARD --shard-index \$g --device cuda:0 \
+       > /tmp/distill_\$g.log 2>&1 & \
+   done; wait; \
+   cat ${OUT}.part* > ${OUT}; \
+   echo "MERGED \$(wc -l < ${OUT}) records from \$NSHARD shards"; \
+   grep -h "^RESULT" /tmp/distill_*.log
 CMDEOF
 
 srun --container-image="$CONTAINER" $MOUNTS bash -c "${cmd}"

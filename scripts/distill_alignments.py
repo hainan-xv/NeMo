@@ -132,6 +132,12 @@ def main():
     )
     ap.add_argument("--batch-duration", type=float, default=200.0)
     ap.add_argument("--max-utts", type=int, default=0, help="0 = all; >0 for a smoke run")
+    # Utterance-level round-robin sharding. One forward per utterance means a
+    # single GPU would need ~14 h for the 2,302-hour subset, past the leg limit;
+    # 8 shards on one node brings that under 2 h. Round-robin rather than
+    # contiguous so every shard sees the same corpus mix and they finish together.
+    ap.add_argument("--num-shards", type=int, default=1)
+    ap.add_argument("--shard-index", type=int, default=0)
     ap.add_argument("--device", default="cuda:0")
     a = ap.parse_args()
 
@@ -164,8 +170,13 @@ def main():
     moved = 0
     words = 0
     with open(a.out, "w") as fo:
+        seen = 0
         for cuts in dl:
             for cut in cuts:
+                i = seen
+                seen += 1
+                if a.num_shards > 1 and (i % a.num_shards) != a.shard_index:
+                    continue
                 rec = _distil_one(m, cut, blank_id, a, dev)
                 if rec is None:
                     continue
