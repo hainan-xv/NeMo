@@ -36,6 +36,7 @@ MOUNTS="--container-mounts=${CODE}:/code,${P}:${P},${DFW}:${DFW},${DATA_ROOT}:${
 read -r -d '' cmd <<CMDEOF || true
 export PYTHONPATH="/code/.:\${PYTHONPATH}" \
 && cd /code \
+&& python /code/scripts/build_sidecar.py --parts "${SIDECAR}.part*" --out ${SIDECAR} \
 && python /code/scripts/apply_distilled_alignments.py \
      --sidecar ${SIDECAR} \
      --subset-cfg ${CFG} \
