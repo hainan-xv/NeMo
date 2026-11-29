@@ -36,6 +36,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import time
+
 import torch
 
 NEG = -1e30
@@ -238,6 +240,7 @@ def main():
     n = 0
     moved = 0
     words = 0
+    t_start = time.time()
     with open(a.out, "w") as fo:
         seen = 0
         pending = []
@@ -279,10 +282,14 @@ def main():
         if pending and not done:
             _flush(pending)
         if done:
+            el = time.time() - t_start
             print(f"==> stopping at --max-utts {a.max_utts}", flush=True)
             print(f"RESULT utts={n} words={words} moved={moved/max(words,1):.4f}")
+            print(f"RESULT elapsed_s={el:.1f} utts_per_s={n/max(el,1e-9):.2f} batch_utts={a.batch_utts}")
             return
+    el = time.time() - t_start
     print(f"RESULT utts={n} words={words} moved={moved/max(words,1):.4f}")
+    print(f"RESULT elapsed_s={el:.1f} utts_per_s={n/max(el,1e-9):.2f} batch_utts={a.batch_utts}")
 
 
 class _Identity(torch.utils.data.Dataset):

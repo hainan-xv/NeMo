@@ -50,7 +50,7 @@ read -r -d '' cmd <<CMDEOF || true
 export PYTHONPATH="/code/.:\${PYTHONPATH}" \
 && cd /code \
 && echo "=== BATCHED (batch_utts=${BATCH_UTTS}) ===" \
-&& /usr/bin/time -f "WALL_BATCHED %e s" python /code/scripts/distill_alignments.py \
+&& python /code/scripts/distill_alignments.py \
      --nemo ${NEMO} --input-cfg ${CFG} --out ${OUT} \
      --chunk ${CHUNK} --delay ${DELAY} --max-utts ${NUTTS} \
      --batch-utts ${BATCH_UTTS} --device cuda:0 \
