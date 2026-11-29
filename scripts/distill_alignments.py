@@ -142,6 +142,20 @@ def forward_backward_batched(lp, labels, inp_lens, lab_lens, blank_id):
     llF = torch.zeros(B, device=dev, dtype=torch.float32)
     llB = torch.zeros(B, device=dev, dtype=torch.float32)
 
+    # The kernels index alphas[offset + (T-1)*maxU + U-1] with T=xlen[b] and
+    # U=ylen[b]+1 and do NO bounds checking, so a length that exceeds the
+    # padded tensor reads out of bounds and faults as an illegal address far
+    # from the cause. Validate here, where the message names the culprit.
+    if int(inp_lens.max()) > T:
+        raise AssertionError(f"inp_lens.max()={int(inp_lens.max())} exceeds padded T={T}")
+    if int(lab_lens.max()) > U:
+        raise AssertionError(f"lab_lens.max()={int(lab_lens.max())} exceeds padded U={U}")
+    if labels.shape[1] < U:
+        raise AssertionError(f"labels has {labels.shape[1]} cols, kernel needs >= {U}")
+    # One CUDA block per utterance, one thread per label position.
+    if U1 > 1024:
+        raise AssertionError(f"U+1={U1} exceeds the 1024 threads-per-block limit")
+
     labels_i = labels.to(device=dev, dtype=torch.int32).contiguous()
     xlen = inp_lens.to(device=dev, dtype=torch.int32).contiguous()
     ylen = lab_lens.to(device=dev, dtype=torch.int32).contiguous()
@@ -369,11 +383,20 @@ def _distil_batch(m, items, blank_id, a, dev):
         jnt = m.joint(encoder_outputs=enc, decoder_outputs=decd, encoder_lengths=enc_len)
         lp = torch.log_softmax(jnt.float(), dim=-1)
 
-    post, _ = forward_backward_batched(lp, tgt, enc_len, tlen, blank_id)
+    # The joint CHUNKS internally (RNNTJoint.joint -> chunk_concat_audio), so the
+    # lattice time axis is chunks, NOT encoder frames. Passing enc_len here reads
+    # ~chunk_size times past the end of the tensor; at batch 1 the old code never
+    # noticed because it used lp.shape[0] and had no padding.
+    tlens = m.joint.num_chunks_per_utterance
+    if tlens is None:
+        tlens = torch.full((len(items),), lp.shape[1], dtype=torch.long, device=lp.device)
+    tlens = tlens.to(lp.device).long().clamp(max=lp.shape[1])
+
+    post, _ = forward_backward_batched(lp, tgt, tlens, tlen, blank_id)
 
     recs = []
     for i, it in enumerate(items):
-        Ti = int(enc_len[i])
+        Ti = int(tlens[i])
         recs.append(_assign(it, post[i, :Ti, : ulens[i]], Ti, a))
     return recs
 
