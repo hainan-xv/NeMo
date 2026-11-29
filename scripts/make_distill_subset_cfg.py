@@ -65,7 +65,14 @@ def main():
             )
         out.append(e)
 
-    yaml.safe_dump([{"input_cfg": out}], open(a.out, "w"), sort_keys=False)
+    # Carry the OUTER group entry's own fields through. The loader treats
+    # top-level items as datasets unless type=group, so dropping these makes it
+    # read [0] as a dataset and die with "Missing key type" at [0].type.
+    grp = {k: v for k, v in full[0].items() if k != "input_cfg"}
+    grp.setdefault("type", "group")
+    grp.setdefault("weight", 1.0)
+    grp["input_cfg"] = out
+    yaml.safe_dump([grp], open(a.out, "w"), sort_keys=False)
     print(f"wrote {a.out}")
     print(f"  entries: {len(out)}   hours: {tot:.0f}")
     for e in out:
