@@ -1,13 +1,12 @@
 #!/bin/bash
 #SBATCH -A nemotron_speechprod_asr
 #SBATCH -J nemotron_speechprod_asr:apply-align
-#SBATCH -p batch
+#SBATCH -p cpu_dataprocessing
 #SBATCH -N 1
-#SBATCH -t 01:00:00
-#SBATCH --time-min 00:20:00
-#SBATCH --exclusive
-#SBATCH --mem=0
+#SBATCH -t 02:00:00
 #SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=192G
 #SBATCH --output=slurm_out/%x=%j --error=slurm_out/%x=%j
 # ============================================================================
 # Merge the distilled alignment sidecar into a COPY of the manifest tree.
