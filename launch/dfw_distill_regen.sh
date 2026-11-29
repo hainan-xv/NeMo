@@ -47,6 +47,7 @@ MOUNTS="--container-mounts=${CODE}:/code,${P}:${P},${DFW}:${DFW},${DATA_ROOT}:${
 
 read -r -d '' cmd <<CMDEOF || true
 export PYTHONPATH="/code/.:\${PYTHONPATH}" \
+&& NSHARD=${NSHARD} \
 && cd /code \
 && if [ ! -s ${KEYS} ]; then \
      echo "==> extracting reference key set"; \
