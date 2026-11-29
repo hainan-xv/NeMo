@@ -19,11 +19,16 @@
 # cmp_script_distil, which was trained on the batch-1 output. If coverage also
 # changed, a difference in the eval could not be attributed to the code.
 #
-# Iterates ONE CORPUS AT A TIME (--corpus-index). With several weighted
-# sources Lhotse multiplexes them at random with replacement, so a rerun
-# visits a DIFFERENT random subset -- the first attempt at this missed 6,836
-# of the reference run's keys for exactly that reason. A single source has
-# nothing to multiplex, so each corpus is one deterministic pass.
+# Shards by a STABLE HASH OF THE UTTERANCE KEY and re-iterates the stream.
+#
+# Lhotse multiplexes its sources -- and a corpus's own tar shards -- at random
+# WITH REPLACEMENT, so one pass reaches only part of the data and two passes
+# reach different parts. Sharding by stream POSITION therefore put the same key
+# in different shards on different passes, so no shard could tell whether
+# another had covered it; attempts at exact coverage missed 48,909 then 6,836
+# keys. Hashing the key pins each utterance to one shard permanently, which
+# makes per-shard dedup global; --epochs then re-draws until each shard has
+# covered its whole slice of the allow-list, and stops early when it has.
 #
 # --only-keys pins coverage to the 493,888 utterances the first run happened to
 # reach (it covered 42.9% of the subset, an artefact of weighted-mux resampling
@@ -46,6 +51,7 @@ OUT="${OUT:-${P}/distill/distilled_alignments_v2.jsonl}"
 CHUNK="${CHUNK:-14}"
 DELAY="${DELAY:-3}"
 NSHARD="${NSHARD:-8}"
+EPOCHS="${EPOCHS:-12}"
 
 NEMO_USERS=/lustre/fsw/portfolios/nemotron/users
 DATA_ROOT=/lustre/fsw/portfolios/llmservice/projects/llmservice_nemo_speechlm
@@ -69,17 +75,14 @@ print('reference keys:', len(seen))
 "; \
    fi \
 && wc -l ${KEYS} \
-&& NCORP=\$(python -c "import yaml;print(len(yaml.safe_load(open('${CFG}'))[0]['input_cfg']))") \
-&& echo "corpora: \$NCORP" \
 && rm -f ${OUT}.part* \
-&& for c in \$(seq 0 \$((NCORP-1))); do \
-     echo "=== corpus \$c ==="; \
+&& for c in 0; do \
      for g in \$(seq 0 \$((NSHARD-1))); do \
        CUDA_VISIBLE_DEVICES=\$g python /code/scripts/distill_alignments.py \
          --nemo ${NEMO} --input-cfg ${CFG} --out ${OUT}.part_c\${c}_g\$g \
          --chunk ${CHUNK} --delay ${DELAY} --only-keys ${KEYS} \
-         --corpus-index \$c \
          --num-shards ${NSHARD} --shard-index \$g --device cuda:0 \
+         --epochs ${EPOCHS} \
          > /tmp/regen_\${c}_\$g.log 2>&1 & \
      done; wait; \
      for g in \$(seq 0 \$((NSHARD-1))); do tail -2 /tmp/regen_\${c}_\$g.log | grep -E "^RESULT|Error" || true; done; \

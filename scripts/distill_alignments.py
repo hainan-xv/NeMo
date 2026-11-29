@@ -212,6 +212,14 @@ def main():
     ap.add_argument("--max-utts", type=int, default=0, help="0 = all; >0 for a smoke run")
     ap.add_argument("--batch-utts", type=int, default=32, help="utterances per model forward")
     ap.add_argument(
+        "--epochs",
+        type=int,
+        default=1,
+        help="re-iterate the stream up to this many times. Lhotse samples with replacement, so one "
+        "pass reaches only part of --only-keys; extra passes pick up what it missed and stop early "
+        "once the shard's allow-list is fully covered.",
+    )
+    ap.add_argument(
         "--corpus-index",
         type=int,
         default=-1,
@@ -272,7 +280,9 @@ def main():
                 k = line.rstrip("\n")
                 if k:
                     only.add(k)
-        print(f"==> restricting to {len(only)} keys from {a.only_keys}", flush=True)
+        if a.num_shards > 1:
+            only = {k for k in only if _shard_of(k, a.num_shards) == a.shard_index}
+        print(f"==> restricting to {len(only)} keys (shard {a.shard_index}/{a.num_shards})", flush=True)
     emitted = set() if only is not None else None
 
     n = 0
@@ -297,17 +307,26 @@ def main():
                     done = True
                     return
 
-        for cuts in dl:
+        for _epoch in range(max(1, a.epochs)):
+          if done or (only is not None and len(emitted) >= len(only)):
+              break
+          print(f"==> pass {_epoch}: {0 if only is None else len(emitted)}/"
+                f"{0 if only is None else len(only)} covered", flush=True)
+          for cuts in dl:
             for cut in cuts:
-                i = seen
                 seen += 1
-                if a.num_shards > 1 and (i % a.num_shards) != a.shard_index:
+                k = _key(cut)
+                # Shard by a STABLE HASH OF THE KEY, not by stream position.
+                # Lhotse multiplexes its sources (and a corpus's tar shards)
+                # at random, so a key's position varies between passes: with
+                # positional sharding the same key lands in different shards on
+                # different passes, no shard can tell whether another already
+                # covered it, and coverage is a random subset. Hashing the key
+                # pins each utterance to one shard for all time, which makes
+                # per-shard dedup global and coverage reproducible.
+                if a.num_shards > 1 and _shard_of(k, a.num_shards) != a.shard_index:
                     continue
                 if only is not None:
-                    k = _key(cut)
-                    # Skip anything outside the reference run's coverage, and any
-                    # repeat the weighted sampler hands back, so the rerun covers
-                    # the SAME utterance set exactly once.
                     if k not in only or k in emitted:
                         continue
                     emitted.add(k)
@@ -318,7 +337,7 @@ def main():
                 # Bound BOTH the count and the padded audio, so one long
                 # utterance cannot blow up a batch of short ones.
                 pad_samples = max(len(x["audio"]) for x in pending) * len(pending)
-                if only is not None and a.num_shards == 1 and len(emitted) >= len(only):
+                if only is not None and len(emitted) >= len(only):
                     _flush(pending)
                     pending = []
                     done = True
@@ -349,6 +368,13 @@ class _Identity(torch.utils.data.Dataset):
 
     def __getitem__(self, cuts):
         return cuts
+
+
+def _shard_of(key, num_shards):
+    """Stable shard id for an utterance key, independent of stream position."""
+    import hashlib
+
+    return int(hashlib.md5(key.encode("utf-8")).hexdigest()[:8], 16) % num_shards
 
 
 def _select_corpus(ic, idx):
