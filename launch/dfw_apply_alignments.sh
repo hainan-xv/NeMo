@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH -A nemotron_speechprod_asr
 #SBATCH -J nemotron_speechprod_asr:apply-align
-#SBATCH -p cpu_dataprocessing
+#SBATCH -p cpu
 #SBATCH -N 1
 #SBATCH -t 02:00:00
 #SBATCH --ntasks-per-node=1
