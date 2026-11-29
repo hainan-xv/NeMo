@@ -383,16 +383,14 @@ def _assign(item, post_u, T, a):
     return {"key": _key(item["cut"]), "alignments": out, "_moved": moved}
 
 
-def _distil_batch(m, items, blank_id, a, dev):
-    """One forward + one batched forward-backward for a whole list of cuts.
+# One CUDA thread per label position, so the numba kernels cannot take an
+# utterance with more than 1023 tokens. Those are rare but they DO occur, and
+# the batch-1 Python path handled them, so they must not be dropped.
+MAX_NUMBA_U1 = 1024
 
-    Replaces the per-utterance path. At batch 1 the model forward and the
-    anti-diagonal recursion were both launch-overhead bound, which is why a
-    forward-only pass over a small RNN-T cost as much wall-clock as training a
-    1.7B model.
-    """
-    if not items:
-        return []
+
+def _forward_lp(m, items, dev):
+    """Model forward for a list of items -> log-probs plus per-utterance lengths."""
     B = len(items)
     lens = [len(it["audio"]) for it in items]
     maxlen = max(lens)
@@ -414,15 +412,44 @@ def _distil_batch(m, items, blank_id, a, dev):
         jnt = m.joint(encoder_outputs=enc, decoder_outputs=decd, encoder_lengths=enc_len)
         lp = torch.log_softmax(jnt.float(), dim=-1)
 
-    # The joint CHUNKS internally (RNNTJoint.joint -> chunk_concat_audio), so the
-    # lattice time axis is chunks, NOT encoder frames. Passing enc_len here reads
-    # ~chunk_size times past the end of the tensor; at batch 1 the old code never
-    # noticed because it used lp.shape[0] and had no padding.
+    # The joint CHUNKS internally, so the lattice time axis is chunks, NOT
+    # encoder frames; enc_len is in frames and would read far out of bounds.
     tlens = m.joint.num_chunks_per_utterance
     if tlens is None:
-        tlens = torch.full((len(items),), lp.shape[1], dtype=torch.long, device=lp.device)
+        tlens = torch.full((B,), lp.shape[1], dtype=torch.long, device=lp.device)
     tlens = tlens.to(lp.device).long().clamp(max=lp.shape[1])
+    return lp, tlens, tlen, ulens, tgt
 
+
+def _distil_long(m, it, blank_id, a, dev):
+    """One over-long utterance through the Python forward-backward."""
+    lp, tlens, _, ulens, tgt = _forward_lp(m, [it], dev)
+    Ti = int(tlens[0])
+    post, _ = forward_backward(lp[0, :Ti, : ulens[0] + 1], tgt[0, : ulens[0]], blank_id)
+    if post is None:
+        return None
+    return _assign(it, post, Ti, a)
+
+
+def _distil_batch(m, items, blank_id, a, dev):
+    """One forward + one batched forward-backward for a whole list of cuts.
+
+    Replaces the per-utterance path. At batch 1 the model forward and the
+    anti-diagonal recursion were both launch-overhead bound, which is why a
+    forward-only pass over a small RNN-T cost as much wall-clock as training a
+    1.7B model.
+    """
+    if not items:
+        return []
+    long_items = [it for it in items if len(it["ids"]) + 1 > MAX_NUMBA_U1]
+    if long_items:
+        items = [it for it in items if len(it["ids"]) + 1 <= MAX_NUMBA_U1]
+        recs = [r for r in (_distil_long(m, it, blank_id, a, dev) for it in long_items) if r is not None]
+        return recs + _distil_batch(m, items, blank_id, a, dev)
+    if not items:
+        return []
+
+    lp, tlens, tlen, ulens, tgt = _forward_lp(m, items, dev)
     post, _ = forward_backward_batched(lp, tgt, tlens, tlen, blank_id)
 
     recs = []

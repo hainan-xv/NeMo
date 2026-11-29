@@ -156,3 +156,40 @@ def test_batched_numba_posteriors_sum_to_one_per_token():
     )
     s = got[0].sum(0).cpu()
     assert torch.allclose(s, torch.ones(U), atol=1e-3), s
+
+
+@cuda_only
+def test_numba_path_refuses_over_long_utterances_loudly():
+    """U+1 > 1024 must raise a NAMED error, not fault or silently truncate.
+
+    The kernels launch one thread per label position, so they cannot take more
+    than 1024. Real data contains such utterances (U+1=1064 was observed), and
+    the batch-1 Python path handled them -- so the batched path must route them
+    elsewhere rather than drop them. _distil_batch does that; this pins the
+    contract the routing relies on.
+    """
+    from distill_alignments import MAX_NUMBA_U1, forward_backward_batched
+
+    assert MAX_NUMBA_U1 == 1024
+    V, blank, T, U = 6, 5, 4, MAX_NUMBA_U1  # U+1 = 1025, one over
+    lp = torch.log_softmax(torch.randn(1, T, U + 1, V), dim=-1).cuda()
+    lab = torch.randint(0, V - 1, (1, U)).cuda()
+    with pytest.raises(AssertionError, match="threads-per-block"):
+        forward_backward_batched(lp, lab, torch.tensor([T]).cuda(), torch.tensor([U]).cuda(), blank)
+
+
+@cuda_only
+def test_numba_path_rejects_lengths_past_the_padded_extent():
+    """A length longer than the tensor must raise, not read out of bounds.
+
+    This is the frames-vs-chunks bug: the joint chunks internally, so passing
+    encoder FRAME lengths as the lattice time axis indexed ~14x past the end and
+    faulted as CUDA_ERROR_ILLEGAL_ADDRESS far from the cause.
+    """
+    from distill_alignments import forward_backward_batched
+
+    V, blank, T, U = 6, 5, 4, 3
+    lp = torch.log_softmax(torch.randn(1, T, U + 1, V), dim=-1).cuda()
+    lab = torch.randint(0, V - 1, (1, U)).cuda()
+    with pytest.raises(AssertionError, match="exceeds padded T"):
+        forward_backward_batched(lp, lab, torch.tensor([T * 14]).cuda(), torch.tensor([U]).cuda(), blank)
