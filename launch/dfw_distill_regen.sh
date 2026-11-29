@@ -19,6 +19,12 @@
 # cmp_script_distil, which was trained on the batch-1 output. If coverage also
 # changed, a difference in the eval could not be attributed to the code.
 #
+# Iterates ONE CORPUS AT A TIME (--corpus-index). With several weighted
+# sources Lhotse multiplexes them at random with replacement, so a rerun
+# visits a DIFFERENT random subset -- the first attempt at this missed 6,836
+# of the reference run's keys for exactly that reason. A single source has
+# nothing to multiplex, so each corpus is one deterministic pass.
+#
 # --only-keys pins coverage to the 493,888 utterances the first run happened to
 # reach (it covered 42.9% of the subset, an artefact of weighted-mux resampling
 # plus the 4h wall). Each key is processed AT MOST ONCE, so the ~4x duplicate
@@ -63,15 +69,22 @@ print('reference keys:', len(seen))
 "; \
    fi \
 && wc -l ${KEYS} \
-&& for g in \$(seq 0 \$((NSHARD-1))); do \
-     CUDA_VISIBLE_DEVICES=\$g python /code/scripts/distill_alignments.py \
-       --nemo ${NEMO} --input-cfg ${CFG} --out ${OUT}.part\$g \
-       --chunk ${CHUNK} --delay ${DELAY} --only-keys ${KEYS} \
-       --num-shards ${NSHARD} --shard-index \$g --device cuda:0 \
-       > /tmp/regen_\$g.log 2>&1 & \
-   done; wait; \
-   for g in \$(seq 0 \$((NSHARD-1))); do echo "--- shard \$g ---"; tail -3 /tmp/regen_\$g.log; done \
-&& python /code/scripts/build_sidecar.py --parts "${OUT}.part*" --out ${OUT} \
+&& NCORP=\$(python -c "import yaml;print(len(yaml.safe_load(open('${CFG}'))[0]['input_cfg']))") \
+&& echo "corpora: \$NCORP" \
+&& rm -f ${OUT}.part* \
+&& for c in \$(seq 0 \$((NCORP-1))); do \
+     echo "=== corpus \$c ==="; \
+     for g in \$(seq 0 \$((NSHARD-1))); do \
+       CUDA_VISIBLE_DEVICES=\$g python /code/scripts/distill_alignments.py \
+         --nemo ${NEMO} --input-cfg ${CFG} --out ${OUT}.part_c\${c}_g\$g \
+         --chunk ${CHUNK} --delay ${DELAY} --only-keys ${KEYS} \
+         --corpus-index \$c \
+         --num-shards ${NSHARD} --shard-index \$g --device cuda:0 \
+         > /tmp/regen_\${c}_\$g.log 2>&1 & \
+     done; wait; \
+     for g in \$(seq 0 \$((NSHARD-1))); do tail -2 /tmp/regen_\${c}_\$g.log | grep -E "^RESULT|Error" || true; done; \
+   done \
+&& python /code/scripts/build_sidecar.py --parts "${OUT}.part_c*_g*" --out ${OUT} \
 && echo "=== COVERAGE CHECK vs reference ===" \
 && python -c "
 import json

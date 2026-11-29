@@ -212,6 +212,13 @@ def main():
     ap.add_argument("--max-utts", type=int, default=0, help="0 = all; >0 for a smoke run")
     ap.add_argument("--batch-utts", type=int, default=32, help="utterances per model forward")
     ap.add_argument(
+        "--corpus-index",
+        type=int,
+        default=-1,
+        help="process ONLY this entry of input_cfg. Single source => no weighted multiplexing, "
+        "so the stream is a deterministic single pass and coverage is reproducible.",
+    )
+    ap.add_argument(
         "--only-keys",
         default="",
         help="file of utterance keys (one per line). Process ONLY these, and each at most once. "
@@ -245,7 +252,7 @@ def main():
 
     cfg = OmegaConf.create(
         {
-            "input_cfg": OmegaConf.load(a.input_cfg)[0]["input_cfg"],
+            "input_cfg": _select_corpus(OmegaConf.load(a.input_cfg)[0]["input_cfg"], a.corpus_index),
             "sample_rate": 16000,
             "shuffle": False,
             "num_workers": 4,
@@ -342,6 +349,29 @@ class _Identity(torch.utils.data.Dataset):
 
     def __getitem__(self, cuts):
         return cuts
+
+
+def _select_corpus(ic, idx):
+    """Restrict the input_cfg to ONE corpus, so iteration is deterministic.
+
+    With several weighted sources Lhotse MULTIPLEXES them, drawing at random and
+    with replacement: a run visits a random ~4x sample rather than each
+    utterance once, and two runs do not visit the same set. That makes an exact
+    coverage reproduction impossible -- the second run here missed 6,836 of the
+    first run's 493,888 keys simply because its stream never offered them.
+
+    With a single source there is nothing to multiplex, so the stream is one
+    deterministic pass over every utterance. The weight is dropped because it
+    only has meaning relative to other sources.
+    """
+    if idx is None or idx < 0:
+        return ic
+    if idx >= len(ic):
+        raise SystemExit(f"--corpus-index {idx} out of range (input_cfg has {len(ic)} entries)")
+    one = OmegaConf.create(ic[idx])
+    if "weight" in one:
+        del one["weight"]
+    return [one]
 
 
 def _prepare(m, cut, a):
