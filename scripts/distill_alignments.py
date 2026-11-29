@@ -106,6 +106,68 @@ def forward_backward(lp, labels, blank_id):
     return post.exp(), logZ
 
 
+def forward_backward_batched(lp, labels, inp_lens, lab_lens, blank_id):
+    """Batched RNN-T emission posteriors via NeMo's numba CUDA kernels.
+
+    Same quantity as forward_backward(), but for a whole minibatch and without
+    the Python anti-diagonal loop. That loop issued 2*(T+U) iterations of ~8
+    tiny kernels PER UTTERANCE, so the pass was bound by launch overhead rather
+    than arithmetic; the numba kernels do the whole recursion in two launches
+    for the entire batch.
+
+    Args:
+        lp:       [B, T, U+1, V] log-probs, already log_softmax'd over V.
+        labels:   [B, U] int32 label ids.
+        inp_lens: [B] int32, valid T per utterance.
+        lab_lens: [B] int32, valid U per utterance.
+
+    Returns:
+        post: [B, T, U] float32 emission posteriors, and logZ [B].
+    """
+    import numba.cuda as _cuda
+
+    from nemo.collections.asr.parts.numba.rnnt_loss.utils.cuda_utils import gpu_rnnt_kernel
+
+    B, T, U1, V = lp.shape
+    U = U1 - 1
+    dev = lp.device
+    acts = lp.contiguous().view(-1)
+    # lp is ALREADY normalised, and the kernels evaluate denom[col] + acts[...],
+    # so a zero denominator makes them read the log-probs unchanged.
+    denom = torch.zeros(B * T * U1, device=dev, dtype=torch.float32)
+    alphas = torch.zeros(B * T * U1, device=dev, dtype=torch.float32)
+    betas = torch.zeros(B * T * U1, device=dev, dtype=torch.float32)
+    llF = torch.zeros(B, device=dev, dtype=torch.float32)
+    llB = torch.zeros(B, device=dev, dtype=torch.float32)
+
+    labels_i = labels.to(device=dev, dtype=torch.int32).contiguous()
+    xlen = inp_lens.to(device=dev, dtype=torch.int32).contiguous()
+    ylen = lab_lens.to(device=dev, dtype=torch.int32).contiguous()
+
+    if hasattr(_cuda, "external_stream"):
+        stream = _cuda.external_stream(torch.cuda.current_stream(dev).cuda_stream)
+    else:
+        stream = _cuda.default_stream()
+
+    gpu_rnnt_kernel.compute_alphas_kernel[B, U1, stream, 0](
+        acts, denom, alphas, llF, xlen, ylen, labels_i, B, T, U1, V, blank_id
+    )
+    gpu_rnnt_kernel.compute_betas_kernel[B, U1, stream, 0](
+        acts, denom, betas, llB, xlen, ylen, labels_i, B, T, U1, V, blank_id
+    )
+    stream.synchronize()
+
+    alpha = alphas.view(B, T, U1)
+    beta = betas.view(B, T, U1)
+    logZ = llF  # compute_costs_data negates this to form the loss
+
+    if U == 0:
+        return torch.zeros(B, T, 0, device=dev), logZ
+    lab_lp = lp[:, :, :U, :].gather(3, labels_i.long().view(B, 1, U, 1).expand(B, T, U, 1)).squeeze(3)
+    post = torch.exp(alpha[:, :, :U] + lab_lp + beta[:, :, 1:] - logZ.view(B, 1, 1))
+    return post, logZ
+
+
 def words_from_tokens(tokenizer, ids):
     """Index of each word's LAST token -- CHAT emits a word at its final chunk."""
     try:
@@ -132,6 +194,13 @@ def main():
     )
     ap.add_argument("--batch-duration", type=float, default=200.0)
     ap.add_argument("--max-utts", type=int, default=0, help="0 = all; >0 for a smoke run")
+    ap.add_argument("--batch-utts", type=int, default=32, help="utterances per model forward")
+    ap.add_argument(
+        "--batch-samples",
+        type=int,
+        default=32 * 16000 * 30,
+        help="cap on batch_size * max_audio_samples, so one long cut cannot OOM a batch",
+    )
     # Utterance-level round-robin sharding. One forward per utterance means a
     # single GPU would need ~14 h for the 2,302-hour subset, past the leg limit;
     # 8 shards on one node brings that under 2 h. Round-robin rather than
@@ -171,25 +240,48 @@ def main():
     words = 0
     with open(a.out, "w") as fo:
         seen = 0
+        pending = []
+        done = False
+
+        def _flush(pending):
+            nonlocal n, words, moved, done
+            for rec in _distil_batch(m, pending, blank_id, a, dev):
+                fo.write(json.dumps(rec) + "\n")
+                words += len(rec["alignments"])
+                moved += rec["_moved"]
+                n += 1
+                if n % 2000 == 0:
+                    print(f"    {n} utts, {words} words, {moved/max(words,1):.1%} moved", flush=True)
+                if a.max_utts and n >= a.max_utts:
+                    done = True
+                    return
+
         for cuts in dl:
             for cut in cuts:
                 i = seen
                 seen += 1
                 if a.num_shards > 1 and (i % a.num_shards) != a.shard_index:
                     continue
-                rec = _distil_one(m, cut, blank_id, a, dev)
-                if rec is None:
+                item = _prepare(m, cut, a)
+                if item is None:
                     continue
-                fo.write(json.dumps(rec) + "\n")
-                words += len(rec["alignments"])
-                moved += rec["_moved"]
-                n += 1
-                if n % 500 == 0:
-                    print(f"    {n} utts, {words} words, {moved/max(words,1):.1%} moved", flush=True)
-                if a.max_utts and n >= a.max_utts:
-                    print(f"==> stopping at --max-utts {a.max_utts}", flush=True)
-                    print(f"RESULT utts={n} words={words} moved={moved/max(words,1):.4f}")
-                    return
+                pending.append(item)
+                # Bound BOTH the count and the padded audio, so one long
+                # utterance cannot blow up a batch of short ones.
+                pad_samples = max(len(x["audio"]) for x in pending) * len(pending)
+                if len(pending) >= a.batch_utts or pad_samples >= a.batch_samples:
+                    _flush(pending)
+                    pending = []
+                    if done:
+                        break
+            if done:
+                break
+        if pending and not done:
+            _flush(pending)
+        if done:
+            print(f"==> stopping at --max-utts {a.max_utts}", flush=True)
+            print(f"RESULT utts={n} words={words} moved={moved/max(words,1):.4f}")
+            return
     print(f"RESULT utts={n} words={words} moved={moved/max(words,1):.4f}")
 
 
@@ -198,6 +290,85 @@ class _Identity(torch.utils.data.Dataset):
 
     def __getitem__(self, cuts):
         return cuts
+
+
+def _prepare(m, cut, a):
+    """CPU-side prep for one cut. Returns None if the cut is unusable.
+
+    Split out of _distil_one so a whole batch can be prepared, then run through
+    the model in ONE forward instead of one forward per utterance.
+    """
+    import numpy as np
+
+    al = (cut.custom or {}).get("alignments", None)
+    text = (cut.custom or {}).get("text", None) or getattr(cut.supervisions[0], "text", None)
+    if not al or not text:
+        return None
+    ids = m.tokenizer.text_to_ids(text)
+    if not ids:
+        return None
+    last = words_from_tokens(m.tokenizer, ids)
+    if len(last) != len(al):
+        return None  # tokeniser and aligner disagree on words
+    audio = np.asarray(cut.load_audio()).reshape(-1)
+    return {"cut": cut, "al": al, "ids": ids, "last": last, "audio": audio}
+
+
+def _assign(item, post_u, T, a):
+    """Turn one utterance's posteriors into rewritten word timestamps."""
+    out, moved = [], 0
+    for w, u in enumerate(item["last"]):
+        t_model = int(post_u[:, u].argmax())
+        src = item["al"][w]
+        t_align = int((float(src["end_time"]) / a.frame + a.delay) // a.chunk)
+        t_align = max(0, min(T - 1, t_align))
+        if t_model == t_align:
+            end_t = float(src["end_time"])
+        else:
+            end_t = (t_model * a.chunk + a.chunk * 0.5 - a.delay) * a.frame
+            moved += 1
+        out.append({"text": src["text"], "start_time": float(src["start_time"]), "end_time": round(end_t, 4)})
+    return {"key": _key(item["cut"]), "alignments": out, "_moved": moved}
+
+
+def _distil_batch(m, items, blank_id, a, dev):
+    """One forward + one batched forward-backward for a whole list of cuts.
+
+    Replaces the per-utterance path. At batch 1 the model forward and the
+    anti-diagonal recursion were both launch-overhead bound, which is why a
+    forward-only pass over a small RNN-T cost as much wall-clock as training a
+    1.7B model.
+    """
+    if not items:
+        return []
+    B = len(items)
+    lens = [len(it["audio"]) for it in items]
+    maxlen = max(lens)
+    sig = torch.zeros(B, maxlen, dtype=torch.float32, device=dev)
+    for i, it in enumerate(items):
+        sig[i, : lens[i]] = torch.from_numpy(it["audio"]).to(dev)
+    slen = torch.tensor(lens, dtype=torch.long, device=dev)
+
+    ulens = [len(it["ids"]) for it in items]
+    maxU = max(ulens)
+    tgt = torch.zeros(B, maxU, dtype=torch.long, device=dev)
+    for i, it in enumerate(items):
+        tgt[i, : ulens[i]] = torch.tensor(it["ids"], dtype=torch.long, device=dev)
+    tlen = torch.tensor(ulens, dtype=torch.long, device=dev)
+
+    with torch.no_grad():
+        enc, enc_len = m.forward(input_signal=sig, input_signal_length=slen)
+        decd, _, _ = m.decoder(targets=tgt, target_length=tlen)
+        jnt = m.joint(encoder_outputs=enc, decoder_outputs=decd, encoder_lengths=enc_len)
+        lp = torch.log_softmax(jnt.float(), dim=-1)
+
+    post, _ = forward_backward_batched(lp, tgt, enc_len, tlen, blank_id)
+
+    recs = []
+    for i, it in enumerate(items):
+        Ti = int(enc_len[i])
+        recs.append(_assign(it, post[i, :Ti, : ulens[i]], Ti, a))
+    return recs
 
 
 def _distil_one(m, cut, blank_id, a, dev):
