@@ -368,6 +368,8 @@ def _select_corpus(ic, idx):
         return ic
     if idx >= len(ic):
         raise SystemExit(f"--corpus-index {idx} out of range (input_cfg has {len(ic)} entries)")
+    from omegaconf import OmegaConf
+
     one = OmegaConf.create(ic[idx])
     if "weight" in one:
         del one["weight"]
