@@ -212,6 +212,12 @@ def main():
     ap.add_argument("--max-utts", type=int, default=0, help="0 = all; >0 for a smoke run")
     ap.add_argument("--batch-utts", type=int, default=32, help="utterances per model forward")
     ap.add_argument(
+        "--only-keys",
+        default="",
+        help="file of utterance keys (one per line). Process ONLY these, and each at most once. "
+        "Used to reproduce a previous run's EXACT coverage so a rerun isolates the code change.",
+    )
+    ap.add_argument(
         "--batch-samples",
         type=int,
         default=32 * 16000 * 30,
@@ -251,6 +257,17 @@ def main():
     )
     dl = get_lhotse_dataloader_from_config(cfg, global_rank=0, world_size=1, dataset=_Identity())
 
+    only = None
+    if a.only_keys:
+        only = set()
+        with open(a.only_keys) as fk:
+            for line in fk:
+                k = line.rstrip("\n")
+                if k:
+                    only.add(k)
+        print(f"==> restricting to {len(only)} keys from {a.only_keys}", flush=True)
+    emitted = set() if only is not None else None
+
     n = 0
     moved = 0
     words = 0
@@ -279,6 +296,14 @@ def main():
                 seen += 1
                 if a.num_shards > 1 and (i % a.num_shards) != a.shard_index:
                     continue
+                if only is not None:
+                    k = _key(cut)
+                    # Skip anything outside the reference run's coverage, and any
+                    # repeat the weighted sampler hands back, so the rerun covers
+                    # the SAME utterance set exactly once.
+                    if k not in only or k in emitted:
+                        continue
+                    emitted.add(k)
                 item = _prepare(m, cut, a)
                 if item is None:
                     continue
@@ -286,6 +311,11 @@ def main():
                 # Bound BOTH the count and the padded audio, so one long
                 # utterance cannot blow up a batch of short ones.
                 pad_samples = max(len(x["audio"]) for x in pending) * len(pending)
+                if only is not None and a.num_shards == 1 and len(emitted) >= len(only):
+                    _flush(pending)
+                    pending = []
+                    done = True
+                    break
                 if len(pending) >= a.batch_utts or pad_samples >= a.batch_samples:
                     _flush(pending)
                     pending = []
@@ -297,7 +327,8 @@ def main():
             _flush(pending)
         if done:
             el = time.time() - t_start
-            print(f"==> stopping at --max-utts {a.max_utts}", flush=True)
+            why = f"--max-utts {a.max_utts}" if a.max_utts and n >= a.max_utts else "allow-list exhausted"
+            print(f"==> stopping: {why}", flush=True)
             print(f"RESULT utts={n} words={words} moved={moved/max(words,1):.4f}")
             print(f"RESULT elapsed_s={el:.1f} utts_per_s={n/max(el,1e-9):.2f} batch_utts={a.batch_utts}")
             return
