@@ -85,12 +85,38 @@ def partition_units(units, hours_per_unit, num_jobs):
     return slices, load
 
 
-def claim(path):
-    """Atomically claim a unit. False if another worker already holds it."""
+def claim(path, stale_sec=0):
+    """Atomically claim a unit. False if a LIVE worker already holds it.
+
+    A claim whose worker died -- killed by the wall clock, a node failure, a
+    cancelled job -- would otherwise block its unit forever: the marker says
+    "taken" and no .done ever appears, so every later run skips it. Each leg
+    that times out strands up to one unit per GPU this way.
+
+    So a claim older than stale_sec with no .done beside it is treated as
+    abandoned and taken over. Re-processing a unit is wasteful but safe: output
+    is written to .tmp and renamed, and records are keyed, so the worst case is
+    duplicated effort, never a corrupt part.
+    """
     try:
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     except FileExistsError:
-        return False
+        if stale_sec <= 0:
+            return False
+        done = path[: -len(".claim")] + ".done"
+        if os.path.exists(done):
+            return False  # finished, not abandoned
+        try:
+            age = time.time() - os.path.getmtime(path)
+        except OSError:
+            return False
+        if age < stale_sec:
+            return False  # someone is probably still working on it
+        try:
+            os.remove(path)
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except (FileExistsError, OSError):
+            return False  # another worker reclaimed it first
     os.write(fd, f"{os.uname().nodename} {os.getpid()} {int(time.time())}\n".encode())
     os.close(fd)
     return True
@@ -124,6 +150,13 @@ def main():
         "split, so N workers each replay the whole shard and distil every utterance N times.",
     )
     ap.add_argument("--dry-run", action="store_true", help="list units and exit")
+    ap.add_argument(
+        "--reclaim-stale-sec",
+        type=float,
+        default=5400,
+        help="take over a claim this old that has no .done beside it. Without this, every unit in "
+        "flight when a leg hits the wall is stranded permanently. 0 disables.",
+    )
     ap.add_argument("--num-jobs", type=int, default=1, help="total number of single-node jobs")
     ap.add_argument(
         "--job-index",
@@ -194,7 +227,7 @@ def main():
         if a.max_units and n_units >= a.max_units:
             break
         stem = f"c{ci}_s{k}"
-        if not claim(os.path.join(marks, stem + ".claim")):
+        if not claim(os.path.join(marks, stem + ".claim"), a.reclaim_stale_sec):
             continue
 
         entry = dict(ic[ci])
@@ -280,6 +313,13 @@ def main():
     print(f"RESULT elapsed_s={el:.1f} utts_per_s={n_utt/max(el,1e-9):.2f}")
     left = sum(1 for u in units if not os.path.exists(os.path.join(marks, f"c{u[0]}_s{u[1]}.done")))
     print(f"RESULT units_remaining={left} of {len(units)} (this slice)")
+    stranded = sum(
+        1
+        for u in units
+        if os.path.exists(os.path.join(marks, f"c{u[0]}_s{u[1]}.claim"))
+        and not os.path.exists(os.path.join(marks, f"c{u[0]}_s{u[1]}.done"))
+    )
+    print(f"RESULT units_claimed_but_not_done={stranded}")
     print("RESULT ALL_DONE" if left == 0 else "RESULT MORE_WORK_REMAINS")
 
 

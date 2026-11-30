@@ -157,3 +157,59 @@ def test_partition_single_job_is_everything():
     units = [(0, k, "", "") for k in range(50)]
     slices, _ = partition_units(units, [1.0] * 50, 1)
     assert len(slices) == 1 and len(slices[0]) == 50
+
+
+def test_stale_claim_is_reclaimed(tmp_path):
+    """A claim left by a killed worker must not strand its unit forever."""
+    import os
+    import time
+
+    from distill_all import claim
+
+    p = str(tmp_path / "u.claim")
+    assert claim(p, stale_sec=0) is True
+    assert claim(p, stale_sec=0) is False  # live claim: blocked
+    old = time.time() - 10_000
+    os.utime(p, (old, old))  # pretend the worker died
+    assert claim(p, stale_sec=5400) is True  # abandoned: taken over
+
+
+def test_finished_unit_is_never_reclaimed(tmp_path):
+    """A .done beside the claim means finished, not abandoned -- never redo it."""
+    import os
+    import time
+
+    from distill_all import claim
+
+    p = str(tmp_path / "u.claim")
+    assert claim(p, stale_sec=0) is True
+    open(str(tmp_path / "u.done"), "w").write("1 2 3\n")
+    old = time.time() - 10_000
+    os.utime(p, (old, old))
+    assert claim(p, stale_sec=5400) is False
+
+
+def test_fresh_claim_is_respected_under_reclaim(tmp_path):
+    """A worker still running must not have its unit stolen."""
+    from distill_all import claim
+
+    p = str(tmp_path / "u.claim")
+    assert claim(p, stale_sec=5400) is True
+    assert claim(p, stale_sec=5400) is False
+
+
+def test_reclaim_race_yields_exactly_one_winner(tmp_path):
+    """Many workers spotting the same stale claim: only one may take it."""
+    import os
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from distill_all import claim
+
+    p = str(tmp_path / "u.claim")
+    assert claim(p, stale_sec=0) is True
+    old = time.time() - 10_000
+    os.utime(p, (old, old))
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        wins = list(ex.map(lambda _: claim(p, stale_sec=5400), range(32)))
+    assert sum(1 for w in wins if w) == 1, f"{sum(wins)} workers reclaimed the same unit"
