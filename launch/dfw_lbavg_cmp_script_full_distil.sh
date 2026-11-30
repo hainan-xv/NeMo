@@ -31,7 +31,10 @@
 # <exp>/eval_<ckpt_ts>/<decode_label> and the ckpt mtime is unchanged, so reusing
 # the old name would overwrite the WER numbers already collected.
 #
-# Single checkpoint, no averaging (CKPT= sets RUN_AVERAGING=0).
+# TOP-5 AVERAGED, matching how the 5.83/5.60 board numbers were produced.
+# Reads the _lb SNAPSHOT dir, not the live training dir: the arm is still
+# running with save_top_k=5 so its checkpoint set rotates, and the harness
+# also WRITES <exp>-averaged.ckpt into the directory it reads.
 # ============================================================================
 set -euo pipefail
 mkdir -p slurm_out
@@ -63,7 +66,7 @@ if [[ ! -d "${CACHE_DIR}" ]] || [[ -z "$(ls -A "${CACHE_DIR}" 2>/dev/null)" ]]; 
 fi
 
 echo "==> WER + emission latency: cmp_script_full_distil TOP-5 AVERAGED"
-echo "    ckpt: ${CKPT}   chunk: ${CHUNK_SIZE}   emit_chunk_ids: ON   averaging: OFF"
+echo "    averaging: TOP-5 from ${EXP_NAME}/checkpoints   chunk: ${CHUNK_SIZE}   emit_chunk_ids: ON"
 
 # sbatch copies $0 into Slurm's spool dir, so resolve siblings via SLURM_SUBMIT_DIR.
 resolve_launch_dir() {
