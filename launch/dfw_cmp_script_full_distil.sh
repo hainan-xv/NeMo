@@ -21,6 +21,36 @@
 #SBATCH --exclude=pool0-00407,pool0-01815
 
 # ============================================================================
+# FULL-CORPUS ALIGNMENT EXPERIMENT -- DISTILLED ARM.    (header added for this run;
+# the inherited recipe notes follow below and still describe the model.)
+#
+# Does distilling word->chunk alignments from the CHAT model's RNN-T posteriors
+# beat the shipped forced-aligner timestamps, at full scale?
+#
+#   ctl    : granary_v2_en_full_d0.5_b0.5_dfw_qwen_aligned.yaml   (as shipped)
+#   distil : granary_v2_en_full_DISTILLED.yaml                    (CHAT-derived)
+#
+# The two launchers differ in EXACTLY three lines: job name, EXP_NAME and
+# TRAIN_INPUT_CFG. Same seed (42), max_steps, warmup, LR schedule, chunk size,
+# bucketing and batch sizes -- alignments are the only variable. Audio is
+# shared: only manifest_filepath differs, tarred_audio_filepaths is identical.
+#
+# The manifests are byte-identical apart from word end_time: 101,661,440 of
+# 106,280,671 records rewritten (95.65%), moving 18.42% of words to a different
+# chunk. Records where the tokeniser and the aligner disagree on word count are
+# deliberately left untouched -- pairing them positionally would misalign every
+# word in the utterance.
+#
+# WHY FULL SCALE. The 2,302h version gave 6.51 vs 6.74 (step-matched, chunk 14),
+# but both arms overfit hard past ~8k steps: val_wer bottomed at 6-8k and climbed
+# to 0.19 by 68k, and the leaderboard tracked it (within-run r=+0.987). At
+# 346,580h overfitting does not bind, so this run can actually settle it.
+#
+# ONE SEED each. The subset result rested on a single seed and was ~2% relative;
+# a seed replicate is what would separate the alignment effect from seed noise.
+# ============================================================================
+
+# ============================================================================
 # SCRIPT / TWO-STREAM HYBRID -- FULL-DEPTH FUSION. band_words=0, 4 nodes.
 #
 # From SCRIPT: audio and text meet at layer 0, so they interact through all 28
