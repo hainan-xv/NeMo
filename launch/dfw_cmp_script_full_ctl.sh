@@ -46,6 +46,18 @@
 # to 0.19 by 68k, and the leaderboard tracked it (within-run r=+0.987). At
 # 346,580h overfitting does not bind, so this run can actually settle it.
 #
+# CHUNK_SIZES=[14], NOT the [1,2,7,14,28,42] of cmp_script/cmp_script_band.
+# Deliberate: the alignments were distilled AT CHUNK 14 (delay 3), and for every
+# word where the model disagreed with the aligner the new timestamp is the centre
+# of a chunk-14 bin. Training multi-chunk would apply chunk-14-derived timestamps
+# at five other chunk sizes, where word->chunk assignment falls differently, which
+# would dilute the treatment. Both arms share this setting, so ctl-vs-distil stays
+# valid; it does mean these numbers are NOT directly comparable to the multi-chunk
+# board entries (cmp_script 5.83, cmp_script_band 5.60).
+#
+# Everything else matches the prior full-data SCRIPT runs: max_steps 500000,
+# warmup 10000, lr 1e-4, max_duration 20, val_check_interval 2000, seed 42.
+#
 # ONE SEED each. The subset result rested on a single seed and was ~2% relative;
 # a seed replicate is what would separate the alignment effect from seed noise.
 # ============================================================================
@@ -354,7 +366,7 @@ CONFIG_NAME="${CONFIG_NAME:-cmp_script_distil}"
 # the ~1h of training they did is worth keeping even though their WER was not.
 EXP_NAME="${EXP_NAME:-cmp_script_full_ctl}"
 
-MAX_STEPS="${MAX_STEPS:-100000}"
+MAX_STEPS="${MAX_STEPS:-500000}"
 # --- v2 CHANGES: rebalanced buckets, smaller LR ------------------------------
 #
 # NOT a flat multiplier, unlike the CHAT v2 arms. SCRIPT cannot take one.
@@ -425,7 +437,7 @@ LR="${LR:-1e-4}"
 
 VAL_CHECK_INTERVAL="${VAL_CHECK_INTERVAL:-2000}"
 DELAY="${DELAY:-3}"
-WARMUP_STEPS="${WARMUP_STEPS:-5000}"
+WARMUP_STEPS="${WARMUP_STEPS:-10000}"
 # wandb logging. Training does NOT need it: val_wer lives in checkpoint
 # FILENAMES, not in wandb, so a run with this off loses live curves only.
 CREATE_WANDB="${CREATE_WANDB:-true}"
