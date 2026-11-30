@@ -64,7 +64,7 @@ if [[ ! -d "${CACHE_DIR}" ]] || [[ -z "$(ls -A "${CACHE_DIR}" 2>/dev/null)" ]]; 
     echo "ERROR: leaderboard cache is empty or missing at ${CACHE_DIR}" >&2; exit 1
 fi
 
-echo "==> WER + emission latency: disbest_emit"
+echo "==> WER + emission latency: distil2_best"
 echo "    ckpt: ${CKPT}   chunk: ${CHUNK_SIZE}   emit_chunk_ids: ON   averaging: OFF"
 
 # sbatch copies $0 into Slurm's spool dir, so resolve siblings via SLURM_SUBMIT_DIR.
