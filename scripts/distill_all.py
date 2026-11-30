@@ -143,6 +143,12 @@ def run_unit(m, entry_tmpl, man, tar, blank_id, a, dev, tmp, out, marks, stem):
             "use_bucketing": False,
             "drop_last": False,
             "force_finite": True,
+            # Some shards' tars contain audio with NO record in the matching
+            # JSON manifest (davidai D12a/D12b). The sequential reader otherwise
+            # raises on the first orphan and the whole shard is lost. An orphan
+            # has no manifest entry, hence no alignments to distil, so skipping
+            # it costs nothing -- every utterance we care about is manifest-driven.
+            "skip_missing_manifest_entries": True,
         }
     )
     u_utt = u_word = u_moved = 0
@@ -331,6 +337,7 @@ def main():
         u_utt = u_word = u_moved = 0
         u_seen = set()  # a unit must contain each utterance exactly once
         res = None
+        first_tb = ""
         for attempt in (1, 2):
             # Attempt 1 reads the manifest as shipped. If that fails, attempt 2
             # retries against a sanitized copy: some corpora carry records whose
@@ -344,7 +351,16 @@ def main():
                     tot, rep, drp = sanitize_manifest(man, use_man, k)
                     print(f"    repaired {stem}: {rep}/{tot} shard_id fields, {drp} unparseable", flush=True)
                     if rep == 0 and drp == 0:
-                        break  # nothing was wrong with the manifest; do not loop
+                        # The manifest was fine, so the failure was something
+                        # else. Report it properly instead of abandoning the
+                        # unit with a single uninformative line.
+                        print(
+                            f"!! unit {stem} FAILED: manifest is clean, so sanitizing cannot help; "
+                            f"see the attempt-1 traceback above",
+                            flush=True,
+                        )
+                        print("".join(first_tb.splitlines(True)[-12:]), flush=True)
+                        break
                 except Exception as exc:  # noqa: BLE001
                     print(f"!! unit {stem} sanitize failed: {type(exc).__name__}: {exc}", flush=True)
                     break
@@ -355,6 +371,7 @@ def main():
                 import traceback
 
                 if attempt == 1:
+                    first_tb = traceback.format_exc()
                     print(f"!! unit {stem} attempt 1 failed ({type(exc).__name__}); retrying sanitized", flush=True)
                     continue
                 print(f"!! unit {stem} FAILED: {type(exc).__name__}: {str(exc)[:200]}", flush=True)
