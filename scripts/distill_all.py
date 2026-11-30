@@ -94,6 +94,13 @@ def main():
         "Set it BELOW the Slurm wall so the unit in flight can finish and be marked done.",
     )
     ap.add_argument("--max-units", type=int, default=0, help="0 = unlimited; >0 for a smoke run")
+    ap.add_argument(
+        "--num-workers",
+        type=int,
+        default=1,
+        help="dataloader workers PER UNIT. Must stay 1: a unit is one tar shard and cannot be "
+        "split, so N workers each replay the whole shard and distil every utterance N times.",
+    )
     ap.add_argument("--dry-run", action="store_true", help="list units and exit")
     a = ap.parse_args()
 
@@ -153,7 +160,14 @@ def main():
                 "input_cfg": [entry],
                 "sample_rate": 16000,
                 "shuffle": False,
-                "num_workers": 4,
+                # ONE worker. A unit is a single tar shard, which cannot be split
+                # across dataloader workers -- with num_workers=4 every worker
+                # reads the whole tar and yields every utterance, so each one is
+                # distilled 4 times. The smoke test caught exactly 4.0x
+                # duplication, and this is also what produced the 4.03x
+                # duplication in the original run (misread at the time as
+                # sampler resampling).
+                "num_workers": a.num_workers,
                 "batch_duration": a.batch_duration,
                 "use_bucketing": False,
                 "drop_last": False,
@@ -163,6 +177,7 @@ def main():
         tmp = os.path.join(parts, stem + ".jsonl.tmp")
         out = os.path.join(parts, stem + ".jsonl")
         u_utt = u_word = u_moved = 0
+        u_seen = set()  # a unit must contain each utterance exactly once
         try:
             dl = get_lhotse_dataloader_from_config(cfg, global_rank=0, world_size=1, dataset=_Identity())
             with open(tmp, "w") as fo:
@@ -171,6 +186,9 @@ def main():
                 def flush(pend):
                     nonlocal u_utt, u_word, u_moved
                     for rec in _distil_batch(m, pend, blank_id, a, dev):
+                        if rec["key"] in u_seen:
+                            continue
+                        u_seen.add(rec["key"])
                         fo.write(json.dumps(rec) + "\n")
                         u_word += len(rec["alignments"])
                         u_moved += rec["_moved"]
