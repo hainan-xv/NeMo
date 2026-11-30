@@ -448,6 +448,7 @@ _BANDED_YAMLS = [
     "examples/speechlm2/conf/cmp_script_bandchunk.yaml",
     "examples/speechlm2/conf/cmp_script_band1k.yaml",
     "examples/speechlm2/conf/cmp_script_band1k_multi.yaml",
+    "examples/speechlm2/conf/cmp_script_distil_band.yaml",
 ]
 
 
