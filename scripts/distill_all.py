@@ -85,6 +85,101 @@ def partition_units(units, hours_per_unit, num_jobs):
     return slices, load
 
 
+def sanitize_manifest(src, dst, shard_k):
+    """Rewrite a manifest whose shard_id field is not a usable int.
+
+    Some corpora (librilight, and a dozen others) carry records with
+    shard_id="" -- an empty STRING. Lhotse's tarred adapter then sees shard ids
+    {0, ""}, fails validation, and crashes formatting its own error message on
+    sorted({0, ""}), so the shard is unreadable and the real cause is hidden.
+
+    The file IS manifest_<k>.jsonl, so every record in it belongs to shard k by
+    construction; an empty value is a data-entry defect, not a different shard.
+    Setting it to k is therefore a repair, not a guess. Records that are not
+    valid JSON are dropped -- they could not be read either way.
+
+    Returns (total, repaired, dropped).
+    """
+    total = repaired = dropped = 0
+    with open(src) as fi, open(dst, "w") as fo:
+        for line in fi:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+            except Exception:
+                dropped += 1
+                continue
+            total += 1
+            sid = d.get("shard_id")
+            if not isinstance(sid, int):
+                d["shard_id"] = int(shard_k)
+                repaired += 1
+            fo.write(json.dumps(d) + "\n")
+    return total, repaired, dropped
+
+
+def run_unit(m, entry_tmpl, man, tar, blank_id, a, dev, tmp, out, marks, stem):
+    """Distil one (corpus, tar-shard) unit. Returns (utts, words, moved)."""
+    from distill_alignments import _distil_batch, _Identity, _prepare
+    from omegaconf import OmegaConf
+
+    from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_config
+
+    entry = dict(entry_tmpl)
+    entry["manifest_filepath"] = man
+    entry["tarred_audio_filepaths"] = tar
+    entry.pop("weight", None)  # single source: a weight has no meaning
+    cfg = OmegaConf.create(
+        {
+            "input_cfg": [entry],
+            "sample_rate": 16000,
+            "shuffle": False,
+            # ONE worker: a unit is a single tar shard and cannot be split, so N
+            # workers each replay the whole shard and distil every utterance N times.
+            "num_workers": a.num_workers,
+            "batch_duration": a.batch_duration,
+            "use_bucketing": False,
+            "drop_last": False,
+            "force_finite": True,
+        }
+    )
+    u_utt = u_word = u_moved = 0
+    u_seen = set()  # a unit must contain each utterance exactly once
+    dl = get_lhotse_dataloader_from_config(cfg, global_rank=0, world_size=1, dataset=_Identity())
+    with open(tmp, "w") as fo:
+        pend = []
+
+        def flush(pend):
+            nonlocal u_utt, u_word, u_moved
+            for rec in _distil_batch(m, pend, blank_id, a, dev):
+                if rec["key"] in u_seen:
+                    continue
+                u_seen.add(rec["key"])
+                fo.write(json.dumps(rec) + "\n")
+                u_word += len(rec["alignments"])
+                u_moved += rec["_moved"]
+                u_utt += 1
+
+        for cuts in dl:
+            for cut in cuts:
+                item = _prepare(m, cut, a)
+                if item is None:
+                    continue
+                pend.append(item)
+                pad = max(len(x["audio"]) for x in pend) * len(pend)
+                if len(pend) >= a.batch_utts or pad >= a.batch_samples:
+                    flush(pend)
+                    pend = []
+        if pend:
+            flush(pend)
+    os.replace(tmp, out)  # atomic: a half-written part is never visible
+    with open(os.path.join(marks, stem + ".done"), "w") as f:
+        f.write(f"{u_utt} {u_word} {u_moved}\n")
+    return u_utt, u_word, u_moved
+
+
 def claim(path, stale_sec=0):
     """Atomically claim a unit. False if a LIVE worker already holds it.
 
@@ -193,6 +288,7 @@ def main():
 
     parts = os.path.join(a.out_dir, "parts")
     marks = os.path.join(a.out_dir, "marks")
+    clean_dir = os.path.join(a.out_dir, "clean_manifests")
     os.makedirs(parts, exist_ok=True)
     os.makedirs(marks, exist_ok=True)
 
@@ -230,78 +326,47 @@ def main():
         if not claim(os.path.join(marks, stem + ".claim"), a.reclaim_stale_sec):
             continue
 
-        entry = dict(ic[ci])
-        entry["manifest_filepath"] = man
-        entry["tarred_audio_filepaths"] = tar
-        entry.pop("weight", None)  # single source: a weight has no meaning
-        cfg = OmegaConf.create(
-            {
-                "input_cfg": [entry],
-                "sample_rate": 16000,
-                "shuffle": False,
-                # ONE worker. A unit is a single tar shard, which cannot be split
-                # across dataloader workers -- with num_workers=4 every worker
-                # reads the whole tar and yields every utterance, so each one is
-                # distilled 4 times. The smoke test caught exactly 4.0x
-                # duplication, and this is also what produced the 4.03x
-                # duplication in the original run (misread at the time as
-                # sampler resampling).
-                "num_workers": a.num_workers,
-                "batch_duration": a.batch_duration,
-                "use_bucketing": False,
-                "drop_last": False,
-                "force_finite": True,
-            }
-        )
         tmp = os.path.join(parts, stem + ".jsonl.tmp")
         out = os.path.join(parts, stem + ".jsonl")
         u_utt = u_word = u_moved = 0
         u_seen = set()  # a unit must contain each utterance exactly once
-        try:
-            dl = get_lhotse_dataloader_from_config(cfg, global_rank=0, world_size=1, dataset=_Identity())
-            with open(tmp, "w") as fo:
-                pend = []
-
-                def flush(pend):
-                    nonlocal u_utt, u_word, u_moved
-                    for rec in _distil_batch(m, pend, blank_id, a, dev):
-                        if rec["key"] in u_seen:
-                            continue
-                        u_seen.add(rec["key"])
-                        fo.write(json.dumps(rec) + "\n")
-                        u_word += len(rec["alignments"])
-                        u_moved += rec["_moved"]
-                        u_utt += 1
-
-                for cuts in dl:
-                    for cut in cuts:
-                        item = _prepare(m, cut, a)
-                        if item is None:
-                            continue
-                        pend.append(item)
-                        pad = max(len(x["audio"]) for x in pend) * len(pend)
-                        if len(pend) >= a.batch_utts or pad >= a.batch_samples:
-                            flush(pend)
-                            pend = []
-                if pend:
-                    flush(pend)
-            os.replace(tmp, out)  # atomic: a half-written part is never visible
-            with open(os.path.join(marks, stem + ".done"), "w") as f:
-                f.write(f"{u_utt} {u_word} {u_moved}\n")
-        except Exception as exc:  # noqa: BLE001 - one bad shard must not kill the leg
-            import traceback
-
-            print(f"!! unit {stem} FAILED: {type(exc).__name__}: {str(exc)[:200]}", flush=True)
-            # Without the traceback a systematic failure is undiagnosable: the
-            # message alone cannot say whether it came from our code, the
-            # dataloader or the manifest.
-            print("".join(traceback.format_exc().splitlines(True)[-12:]), flush=True)
-            for p in (tmp, os.path.join(marks, stem + ".claim")):
+        res = None
+        for attempt in (1, 2):
+            # Attempt 1 reads the manifest as shipped. If that fails, attempt 2
+            # retries against a sanitized copy: some corpora carry records whose
+            # shard_id is an empty STRING, which makes Lhotse's tarred adapter
+            # reject the shard and then crash formatting its own error.
+            use_man = man
+            if attempt == 2:
+                os.makedirs(clean_dir, exist_ok=True)
+                use_man = os.path.join(clean_dir, stem + ".jsonl")
                 try:
-                    os.remove(p)
+                    tot, rep, drp = sanitize_manifest(man, use_man, k)
+                    print(f"    repaired {stem}: {rep}/{tot} shard_id fields, {drp} unparseable", flush=True)
+                    if rep == 0 and drp == 0:
+                        break  # nothing was wrong with the manifest; do not loop
+                except Exception as exc:  # noqa: BLE001
+                    print(f"!! unit {stem} sanitize failed: {type(exc).__name__}: {exc}", flush=True)
+                    break
+            try:
+                res = run_unit(m, ic[ci], use_man, tar, blank_id, a, dev, tmp, out, marks, stem)
+                break
+            except Exception as exc:  # noqa: BLE001 - one bad shard must not kill the leg
+                import traceback
+
+                if attempt == 1:
+                    print(f"!! unit {stem} attempt 1 failed ({type(exc).__name__}); retrying sanitized", flush=True)
+                    continue
+                print(f"!! unit {stem} FAILED: {type(exc).__name__}: {str(exc)[:200]}", flush=True)
+                print("".join(traceback.format_exc().splitlines(True)[-12:]), flush=True)
+        if res is None:
+            for pth in (tmp, os.path.join(marks, stem + ".claim")):
+                try:
+                    os.remove(pth)
                 except OSError:
                     pass
             continue
+        u_utt, u_word, u_moved = res
 
         n_units += 1
         n_utt += u_utt

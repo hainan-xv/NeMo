@@ -213,3 +213,76 @@ def test_reclaim_race_yields_exactly_one_winner(tmp_path):
     with ThreadPoolExecutor(max_workers=16) as ex:
         wins = list(ex.map(lambda _: claim(p, stale_sec=5400), range(32)))
     assert sum(1 for w in wins if w) == 1, f"{sum(wins)} workers reclaimed the same unit"
+
+
+def test_sanitize_repairs_empty_string_shard_ids(tmp_path):
+    """shard_id="" makes Lhotse reject the shard AND crash formatting its error.
+
+    The file is manifest_<k>.jsonl, so every record in it belongs to shard k by
+    construction; an empty value is a data defect, not a different shard.
+    """
+    import json
+
+    from distill_all import sanitize_manifest
+
+    src = tmp_path / "manifest_7.jsonl"
+    rows = [{"shard_id": 7, "a": 1}, {"shard_id": "", "a": 2}, {"shard_id": 7, "a": 3}]
+    src.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    dst = tmp_path / "clean.jsonl"
+
+    total, repaired, dropped = sanitize_manifest(str(src), str(dst), 7)
+    assert (total, repaired, dropped) == (3, 1, 0)
+    got = [json.loads(l) for l in open(dst)]
+    assert [g["shard_id"] for g in got] == [7, 7, 7]
+    assert all(isinstance(g["shard_id"], int) for g in got)
+    # sorted() over the shard ids must now work -- that is what crashed NeMo
+    assert sorted({g["shard_id"] for g in got}) == [7]
+
+
+def test_sanitize_preserves_every_other_field(tmp_path):
+    """Only shard_id may change; alignments and text must survive untouched."""
+    import json
+
+    from distill_all import sanitize_manifest
+
+    src = tmp_path / "manifest_3.jsonl"
+    row = {
+        "shard_id": "",
+        "audio_filepath": "a.wav",
+        "text": "hello world",
+        "alignments": [{"text": "hello", "start_time": 0.0, "end_time": 0.5}],
+        "duration": 1.25,
+    }
+    src.write_text(json.dumps(row) + "\n")
+    dst = tmp_path / "c.jsonl"
+    sanitize_manifest(str(src), str(dst), 3)
+    got = json.loads(open(dst).read())
+    assert got["shard_id"] == 3
+    for k in ("audio_filepath", "text", "alignments", "duration"):
+        assert got[k] == row[k], k
+
+
+def test_sanitize_drops_unparseable_lines_only(tmp_path):
+    import json
+
+    from distill_all import sanitize_manifest
+
+    src = tmp_path / "m_0.jsonl"
+    src.write_text(json.dumps({"shard_id": 0}) + "\n" + "{not json\n" + json.dumps({"shard_id": 0}) + "\n")
+    dst = tmp_path / "c.jsonl"
+    total, repaired, dropped = sanitize_manifest(str(src), str(dst), 0)
+    assert (total, repaired, dropped) == (2, 0, 1)
+    assert len(open(dst).read().strip().splitlines()) == 2
+
+
+def test_sanitize_reports_clean_manifest_as_unchanged(tmp_path):
+    """A clean manifest must report 0 repairs, so the retry does not loop."""
+    import json
+
+    from distill_all import sanitize_manifest
+
+    src = tmp_path / "m_2.jsonl"
+    src.write_text("\n".join(json.dumps({"shard_id": 2, "i": i}) for i in range(5)) + "\n")
+    dst = tmp_path / "c.jsonl"
+    total, repaired, dropped = sanitize_manifest(str(src), str(dst), 2)
+    assert (total, repaired, dropped) == (5, 0, 0)
