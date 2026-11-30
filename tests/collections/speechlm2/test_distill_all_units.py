@@ -112,3 +112,48 @@ def test_claim_records_owner(tmp_path):
     assert claim(p)
     body = open(p).read().split()
     assert len(body) == 3 and body[1].isdigit(), body
+
+
+def test_partition_is_disjoint_and_complete():
+    """Every unit in exactly one slice -- a dropped unit is never distilled."""
+    from distill_all import partition_units
+
+    units = [(0, k, f"/m/{k}", f"/t/{k}") for k in range(500)]
+    hours = [1.0 + (k % 17) for k in range(500)]
+    slices, _ = partition_units(units, hours, 13)
+    flat = [u for s in slices for u in s]
+    assert len(flat) == len(units)
+    assert set(flat) == set(units)
+
+
+def test_partition_balances_hours_not_unit_counts():
+    """Units differ ~8x in size, so equal COUNTS would be badly unbalanced."""
+    from distill_all import partition_units
+
+    # half tiny, half huge -- the pathological case for a count-based split
+    units = [(0, k, "", "") for k in range(400)]
+    hours = [1.0 if k % 2 else 8.0 for k in range(400)]
+    slices, load = partition_units(units, hours, 8)
+    assert max(load) / min(load) < 1.02, load  # hours balanced to ~2%
+    counts = [len(s) for s in slices]
+    # counts are allowed to differ; that is the point
+    assert sum(counts) == 400
+
+
+def test_partition_is_deterministic():
+    """A resubmitted job must get the SAME slice, or its .done markers mislead."""
+    from distill_all import partition_units
+
+    units = [(0, k, "", "") for k in range(300)]
+    hours = [(k * 7919) % 23 + 1.0 for k in range(300)]
+    a, _ = partition_units(units, hours, 11)
+    b, _ = partition_units(units, hours, 11)
+    assert a == b
+
+
+def test_partition_single_job_is_everything():
+    from distill_all import partition_units
+
+    units = [(0, k, "", "") for k in range(50)]
+    slices, _ = partition_units(units, [1.0] * 50, 1)
+    assert len(slices) == 1 and len(slices[0]) == 50

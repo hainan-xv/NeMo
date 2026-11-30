@@ -63,6 +63,28 @@ def expand_units(input_cfg):
     return units
 
 
+def partition_units(units, hours_per_unit, num_jobs):
+    """Split units into num_jobs slices of roughly EQUAL AUDIO HOURS.
+
+    Not equal unit counts: a unit is one tar shard and shards differ by ~8x in
+    size between corpora (corpus 0 ~969 utterances, corpus 1 ~8000), so an
+    equal-count split would hand some jobs several times the work of others.
+
+    Longest-processing-time-first bin packing: sort by hours descending and give
+    each unit to the lightest slice so far. Deterministic, so a resubmitted job
+    with the same --job-index gets the same slice and its .done markers still
+    apply.
+    """
+    order = sorted(range(len(units)), key=lambda i: -hours_per_unit[i])
+    slices = [[] for _ in range(num_jobs)]
+    load = [0.0] * num_jobs
+    for i in order:
+        j = min(range(num_jobs), key=lambda x: load[x])
+        slices[j].append(units[i])
+        load[j] += hours_per_unit[i]
+    return slices, load
+
+
 def claim(path):
     """Atomically claim a unit. False if another worker already holds it."""
     try:
@@ -102,6 +124,15 @@ def main():
         "split, so N workers each replay the whole shard and distil every utterance N times.",
     )
     ap.add_argument("--dry-run", action="store_true", help="list units and exit")
+    ap.add_argument("--num-jobs", type=int, default=1, help="total number of single-node jobs")
+    ap.add_argument(
+        "--job-index",
+        type=int,
+        default=0,
+        help="which slice this job owns. Slices are disjoint and balanced by AUDIO HOURS, so "
+        "independent single-node jobs never contend for the same unit and the scheduler can "
+        "backfill them freely.",
+    )
     a = ap.parse_args()
 
     import torch
@@ -111,6 +142,21 @@ def main():
     full = OmegaConf.load(a.input_cfg)
     ic = full[0]["input_cfg"] if isinstance(full, (list, type(full))) and "input_cfg" in full[0] else full
     units = expand_units(ic)
+
+    if a.num_jobs > 1:
+        per_corpus = {}
+        for ci, _k, _m, _t in units:
+            per_corpus[ci] = per_corpus.get(ci, 0) + 1
+        hpu = [float(ic[ci].get("hours", 0)) / per_corpus[ci] for ci, _k, _m, _t in units]
+        slices, load = partition_units(units, hpu, a.num_jobs)
+        if not 0 <= a.job_index < a.num_jobs:
+            raise SystemExit(f"--job-index {a.job_index} out of range for --num-jobs {a.num_jobs}")
+        units = slices[a.job_index]
+        print(
+            f"==> slice {a.job_index}/{a.num_jobs}: {len(units)} units, {load[a.job_index]:.0f} audio-h "
+            f"(slice spread {min(load):.0f}..{max(load):.0f} h)",
+            flush=True,
+        )
 
     parts = os.path.join(a.out_dir, "parts")
     marks = os.path.join(a.out_dir, "marks")
@@ -233,7 +279,7 @@ def main():
     print(f"RESULT leg_units={n_units} leg_utts={n_utt} leg_words={n_word} moved={moved/max(n_word,1):.4f}")
     print(f"RESULT elapsed_s={el:.1f} utts_per_s={n_utt/max(el,1e-9):.2f}")
     left = sum(1 for u in units if not os.path.exists(os.path.join(marks, f"c{u[0]}_s{u[1]}.done")))
-    print(f"RESULT units_remaining={left} of {len(units)}")
+    print(f"RESULT units_remaining={left} of {len(units)} (this slice)")
     print("RESULT ALL_DONE" if left == 0 else "RESULT MORE_WORK_REMAINS")
 
 
