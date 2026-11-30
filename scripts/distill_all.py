@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Resumable, exhaustive distillation over the full corpus.
+
+WHY A UNIT DRIVER. Lhotse multiplexes its sources -- and a corpus's own tar
+shards -- at RANDOM WITH REPLACEMENT. One pass therefore reaches only part of
+the data, two passes reach different parts, and no amount of re-running
+converges on complete coverage. Earlier attempts to reproduce a key set that
+way missed 48,909 then 6,836 utterances.
+
+A single tar shard is a SINGLE source, so there is nothing to multiplex and the
+stream is one deterministic pass over exactly its contents. This driver treats
+(corpus, tar-shard) as the unit of work:
+
+  * exhaustive   -- every unit processed once covers the corpus exactly
+  * resumable    -- a unit is done when its .done marker exists, so a 4h leg
+                    that ends mid-corpus loses at most one unit
+  * parallel     -- units are claimed with O_EXCL, so N workers across any
+                    number of jobs never process the same unit twice
+  * interruptible-- output is written to .tmp and renamed, so a killed worker
+                    leaves no half-written part that a later run would trust
+
+Usage (one worker per GPU; resubmit the same job until it reports ALL_DONE):
+  python scripts/distill_all.py --nemo M.nemo --input-cfg full.yaml \\
+      --out-dir /path/out --deadline-sec 13500
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+
+RANGE_RE = re.compile(r"__OP_(\d+)\.\.(\d+)_CL_")
+
+
+def expand_units(input_cfg):
+    """(corpus_index, shard_index, manifest_path, tar_path) for every tar shard.
+
+    The config names a RANGE (``manifest__OP_0..64_CL_.jsonl``); on disk those
+    are ``manifest_0.jsonl`` .. ``manifest_64.jsonl`` beside ``audio_K.tar``.
+    """
+    units = []
+    for ci, e in enumerate(input_cfg):
+        man = str(e.get("manifest_filepath", ""))
+        tar = str(e.get("tarred_audio_filepaths", ""))
+        m = RANGE_RE.search(man)
+        if not m:
+            units.append((ci, 0, man, tar))  # single, unsharded source
+            continue
+        lo, hi = int(m.group(1)), int(m.group(2))
+        for k in range(lo, hi + 1):
+            units.append(
+                (
+                    ci,
+                    k,
+                    RANGE_RE.sub(f"_{k}", man),
+                    RANGE_RE.sub(f"_{k}", tar),
+                )
+            )
+    return units
+
+
+def claim(path):
+    """Atomically claim a unit. False if another worker already holds it."""
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        return False
+    os.write(fd, f"{os.uname().nodename} {os.getpid()} {int(time.time())}\n".encode())
+    os.close(fd)
+    return True
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--nemo", required=True)
+    ap.add_argument("--input-cfg", required=True)
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--chunk", type=int, default=14)
+    ap.add_argument("--frame", type=float, default=0.08)
+    ap.add_argument("--delay", type=int, default=3)
+    ap.add_argument("--batch-utts", type=int, default=32)
+    ap.add_argument("--batch-samples", type=int, default=32 * 16000 * 30)
+    ap.add_argument("--batch-duration", type=float, default=200.0)
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument(
+        "--deadline-sec",
+        type=float,
+        default=0,
+        help="stop claiming new units once this many seconds have elapsed; 0 = no limit. "
+        "Set it BELOW the Slurm wall so the unit in flight can finish and be marked done.",
+    )
+    ap.add_argument("--max-units", type=int, default=0, help="0 = unlimited; >0 for a smoke run")
+    ap.add_argument("--dry-run", action="store_true", help="list units and exit")
+    a = ap.parse_args()
+
+    import torch
+    from distill_alignments import _distil_batch, _prepare
+    from omegaconf import OmegaConf
+
+    full = OmegaConf.load(a.input_cfg)
+    ic = full[0]["input_cfg"] if isinstance(full, (list, type(full))) and "input_cfg" in full[0] else full
+    units = expand_units(ic)
+
+    parts = os.path.join(a.out_dir, "parts")
+    marks = os.path.join(a.out_dir, "marks")
+    os.makedirs(parts, exist_ok=True)
+    os.makedirs(marks, exist_ok=True)
+
+    pending = [u for u in units if not os.path.exists(os.path.join(marks, f"c{u[0]}_s{u[1]}.done"))]
+    print(f"==> units total={len(units)} pending={len(pending)}", flush=True)
+    if a.dry_run:
+        for u in units[:20]:
+            print("   ", u[0], u[1], os.path.basename(u[2]), os.path.basename(u[3]))
+        return
+    if not pending:
+        print("RESULT ALL_DONE")
+        return
+
+    from distill_alignments import _Identity
+
+    from nemo.collections.asr.models import ASRModel
+    from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_config
+
+    dev = torch.device(a.device)
+    m = ASRModel.restore_from(a.nemo, map_location=dev)
+    m.eval()  # dropout/batchnorm OFF: the teacher must be deterministic
+    blank_id = m.joint.num_classes_with_blank - 1
+    print(f"==> model ready, blank_id={blank_id}, chunk={a.chunk}", flush=True)
+
+    t0 = time.time()
+    n_units = n_utt = n_word = 0
+    moved = 0
+    for ci, k, man, tar in pending:
+        if a.deadline_sec and (time.time() - t0) > a.deadline_sec:
+            print(f"==> deadline reached, stopping with units done this leg={n_units}", flush=True)
+            break
+        if a.max_units and n_units >= a.max_units:
+            break
+        stem = f"c{ci}_s{k}"
+        if not claim(os.path.join(marks, stem + ".claim")):
+            continue
+
+        entry = dict(ic[ci])
+        entry["manifest_filepath"] = man
+        entry["tarred_audio_filepaths"] = tar
+        entry.pop("weight", None)  # single source: a weight has no meaning
+        cfg = OmegaConf.create(
+            {
+                "input_cfg": [entry],
+                "sample_rate": 16000,
+                "shuffle": False,
+                "num_workers": 4,
+                "batch_duration": a.batch_duration,
+                "use_bucketing": False,
+                "drop_last": False,
+                "force_finite": True,
+            }
+        )
+        tmp = os.path.join(parts, stem + ".jsonl.tmp")
+        out = os.path.join(parts, stem + ".jsonl")
+        u_utt = u_word = u_moved = 0
+        try:
+            dl = get_lhotse_dataloader_from_config(cfg, global_rank=0, world_size=1, dataset=_Identity())
+            with open(tmp, "w") as fo:
+                pend = []
+
+                def flush(pend):
+                    nonlocal u_utt, u_word, u_moved
+                    for rec in _distil_batch(m, pend, blank_id, a, dev):
+                        fo.write(json.dumps(rec) + "\n")
+                        u_word += len(rec["alignments"])
+                        u_moved += rec["_moved"]
+                        u_utt += 1
+
+                for cuts in dl:
+                    for cut in cuts:
+                        item = _prepare(m, cut, a)
+                        if item is None:
+                            continue
+                        pend.append(item)
+                        pad = max(len(x["audio"]) for x in pend) * len(pend)
+                        if len(pend) >= a.batch_utts or pad >= a.batch_samples:
+                            flush(pend)
+                            pend = []
+                if pend:
+                    flush(pend)
+            os.replace(tmp, out)  # atomic: a half-written part is never visible
+            with open(os.path.join(marks, stem + ".done"), "w") as f:
+                f.write(f"{u_utt} {u_word} {u_moved}\n")
+        except Exception as exc:  # noqa: BLE001 - one bad shard must not kill the leg
+            print(f"!! unit {stem} FAILED: {type(exc).__name__}: {str(exc)[:200]}", flush=True)
+            for p in (tmp, os.path.join(marks, stem + ".claim")):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+            continue
+
+        n_units += 1
+        n_utt += u_utt
+        n_word += u_word
+        moved += u_moved
+        el = time.time() - t0
+        print(
+            f"    unit {stem}: utts={u_utt} moved={u_moved/max(u_word,1):.1%} "
+            f"| leg: units={n_units} utts={n_utt} {n_utt/max(el,1e-9):.1f} utt/s",
+            flush=True,
+        )
+
+    el = time.time() - t0
+    print(f"RESULT leg_units={n_units} leg_utts={n_utt} leg_words={n_word} moved={moved/max(n_word,1):.4f}")
+    print(f"RESULT elapsed_s={el:.1f} utts_per_s={n_utt/max(el,1e-9):.2f}")
+    left = sum(1 for u in units if not os.path.exists(os.path.join(marks, f"c{u[0]}_s{u[1]}.done")))
+    print(f"RESULT units_remaining={left} of {len(units)}")
+    print("RESULT ALL_DONE" if left == 0 else "RESULT MORE_WORK_REMAINS")
+
+
+if __name__ == "__main__":
+    main()

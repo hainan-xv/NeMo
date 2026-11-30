@@ -1,0 +1,114 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Work-unit expansion and claiming for the resumable full-corpus distillation.
+
+These are the two places a multi-day run can be silently wrong:
+
+  * expansion -- a dropped shard means those utterances are never distilled,
+    and nothing downstream notices: the manifests simply keep their original
+    alignments for that slice.
+  * claiming  -- two workers on the same unit duplicate work and race on the
+    same output file, which under a non-atomic write yields an interleaved,
+    corrupt part.
+"""
+import os
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "scripts"))
+
+from distill_all import claim, expand_units  # noqa: E402
+
+
+def _entry(man, tar, **kw):
+    d = {"manifest_filepath": man, "tarred_audio_filepaths": tar}
+    d.update(kw)
+    return d
+
+
+def test_expands_every_shard_in_the_range_inclusive():
+    """__OP_0..64_CL_ is 65 shards -- an off-by-one silently drops a whole tar."""
+    units = expand_units([_entry("/m/manifest__OP_0..64_CL_.jsonl", "/t/audio__OP_0..64_CL_.tar")])
+    assert len(units) == 65
+    assert [u[1] for u in units] == list(range(65))
+    assert units[0][2] == "/m/manifest_0.jsonl"
+    assert units[0][3] == "/t/audio_0.tar"
+    assert units[64][2] == "/m/manifest_64.jsonl"
+    assert units[64][3] == "/t/audio_64.tar"
+
+
+def test_manifest_and_tar_shard_indices_stay_paired():
+    """Shard k's manifest must be read with shard k's tar, never another's."""
+    units = expand_units([_entry("/m/manifest__OP_0..9_CL_.jsonl", "/t/audio__OP_0..9_CL_.tar")])
+    for _, k, man, tar in units:
+        assert man.endswith(f"manifest_{k}.jsonl")
+        assert tar.endswith(f"audio_{k}.tar")
+
+
+def test_non_contiguous_start_is_honoured():
+    units = expand_units([_entry("/m/manifest__OP_7..9_CL_.jsonl", "/t/audio__OP_7..9_CL_.tar")])
+    assert [u[1] for u in units] == [7, 8, 9]
+
+
+def test_unsharded_source_is_a_single_unit():
+    units = expand_units([_entry("/m/manifest.jsonl", "/t/audio.tar")])
+    assert units == [(0, 0, "/m/manifest.jsonl", "/t/audio.tar")]
+
+
+def test_corpus_index_distinguishes_identically_sharded_corpora():
+    """Two corpora both with shard 0 must be different units, or one overwrites the other."""
+    units = expand_units(
+        [
+            _entry("/a/manifest__OP_0..1_CL_.jsonl", "/a/audio__OP_0..1_CL_.tar"),
+            _entry("/b/manifest__OP_0..1_CL_.jsonl", "/b/audio__OP_0..1_CL_.tar"),
+        ]
+    )
+    stems = [f"c{ci}_s{k}" for ci, k, _, _ in units]
+    assert len(set(stems)) == len(stems) == 4
+    assert set(stems) == {"c0_s0", "c0_s1", "c1_s0", "c1_s1"}
+
+
+def test_total_units_sum_over_corpora(tmp_path):
+    units = expand_units(
+        [
+            _entry("/a/m__OP_0..2_CL_.jsonl", "/a/a__OP_0..2_CL_.tar"),
+            _entry("/b/m__OP_0..4_CL_.jsonl", "/b/a__OP_0..4_CL_.tar"),
+            _entry("/c/m.jsonl", "/c/a.tar"),
+        ]
+    )
+    assert len(units) == 3 + 5 + 1
+
+
+def test_claim_is_exclusive(tmp_path):
+    """Only the first caller may own a unit."""
+    p = str(tmp_path / "c0_s0.claim")
+    assert claim(p) is True
+    assert claim(p) is False
+
+
+def test_claim_is_atomic_under_concurrency(tmp_path):
+    """Exactly one of many racing workers wins -- otherwise two write one part."""
+    p = str(tmp_path / "unit.claim")
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        wins = list(ex.map(lambda _: claim(p), range(64)))
+    assert sum(1 for w in wins if w) == 1, f"{sum(wins)} workers claimed the same unit"
+
+
+def test_claim_records_owner(tmp_path):
+    p = str(tmp_path / "x.claim")
+    assert claim(p)
+    body = open(p).read().split()
+    assert len(body) == 3 and body[1].isdigit(), body
