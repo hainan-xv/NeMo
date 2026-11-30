@@ -289,7 +289,13 @@ def main():
             with open(os.path.join(marks, stem + ".done"), "w") as f:
                 f.write(f"{u_utt} {u_word} {u_moved}\n")
         except Exception as exc:  # noqa: BLE001 - one bad shard must not kill the leg
+            import traceback
+
             print(f"!! unit {stem} FAILED: {type(exc).__name__}: {str(exc)[:200]}", flush=True)
+            # Without the traceback a systematic failure is undiagnosable: the
+            # message alone cannot say whether it came from our code, the
+            # dataloader or the manifest.
+            print("".join(traceback.format_exc().splitlines(True)[-12:]), flush=True)
             for p in (tmp, os.path.join(marks, stem + ".claim")):
                 try:
                     os.remove(p)
