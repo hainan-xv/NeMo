@@ -17,7 +17,10 @@ P="${DFW}/hainanx"; CODE="${P}/NeMo_SCRIPT_cc"
 CONTAINER="${CONTAINER:-${DFW}/users/heh/containers/nemo-26.02-streaming-speechlm.sqsh}"
 HEH=/lustre/fsw/portfolios/nemotron/users/heh
 NEMO_USERS=/lustre/fsw/portfolios/nemotron/users
-MOUNTS="--container-mounts=${CODE}:/code,${P}:${P},${DFW}:${DFW},${NEMO_USERS}:${NEMO_USERS}"
+# Part of the corpus lives on the llmservice portfolio; without this mount the
+# validator cannot open those tars.
+DATA_ROOT=/lustre/fsw/portfolios/llmservice/projects/llmservice_nemo_speechlm
+MOUNTS="--container-mounts=${CODE}:/code,${P}:${P},${DFW}:${DFW},${NEMO_USERS}:${NEMO_USERS},${DATA_ROOT}:${DATA_ROOT}"
 CFG="${HEH}/data_configs/granary_v2_en_full_d0.5_b0.5_dfw_qwen_aligned.yaml"
 read -r -d '' cmd <<CMDEOF || true
 export PYTHONPATH="/code/.:\${PYTHONPATH}" && cd /code \

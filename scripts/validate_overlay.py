@@ -42,7 +42,7 @@ def main():
 
     checked_units = checked_cuts = 0
     diff_cuts = 0
-    no_applied = no_part = 0
+    no_applied = no_part = no_tar = 0
     examples = []
 
     for ci, k, man, tar in units:
@@ -55,6 +55,9 @@ def main():
             continue
         if not os.path.isfile(side):
             no_part += 1
+            continue
+        if not os.path.isfile(tar):
+            no_tar += 1
             continue
 
         kw = dict(tar_paths=tar, shuffle_shards=False, shard_seed=0, skip_missing_manifest_entries=True)
@@ -84,7 +87,7 @@ def main():
         print(f"  unit c{ci}_s{k}: {n} cuts, running diffs={diff_cuts}", flush=True)
 
     print(f"RESULT units={checked_units} cuts={checked_cuts} differing_cuts={diff_cuts}")
-    print(f"RESULT skipped no_applied={no_applied} no_sidecar={no_part}")
+    print(f"RESULT skipped no_applied={no_applied} no_sidecar={no_part} no_tar={no_tar}")
     for e in examples:
         print("EXAMPLE " + e)
     if checked_cuts == 0:
