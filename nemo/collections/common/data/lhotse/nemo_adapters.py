@@ -298,10 +298,19 @@ class LazyNeMoTarredIterator:
         text_field: str = "text",
         lang_field: str = "lang",
         skip_missing_manifest_entries: bool = False,
+        alignment_overlay_root: str | None = None,
         extra_fields: list[dict[str, str]] | None = None,
         slice_length: int = None,
     ) -> None:
         self.skip_missing_manifest_entries = skip_missing_manifest_entries
+        # Optional sidecar tree of replacement word alignments, laid out mirroring
+        # the manifest paths: <root>/<manifest path minus leading slash>. Lets a
+        # run train on different alignments WITHOUT copying the manifest tree --
+        # that copy is ~1.8TB to change a field whose content is ~200GB, and it
+        # has to be redone for every alignment variant.
+        self.alignment_overlay_root = alignment_overlay_root
+        self._overlay_cache_path = None
+        self._overlay_cache = None
         self.shard_id_to_manifest: dict[int, Iterable[dict]]
         self.paths = expand_sharded_filepaths(manifest_path)
         if len(self.paths) == 1:
@@ -473,6 +482,53 @@ class LazyNeMoTarredIterator:
             if cntr == self.slice_length:
                 break
 
+    def _alignment_overlay(self, manifest_path):
+        """Replacement alignments for one manifest shard, or None.
+
+        Cached on the shard path: the sequential reader works through one shard
+        at a time, so a single-entry cache is enough and avoids re-reading a few
+        MB per utterance.
+        """
+        if not self.alignment_overlay_root:
+            return None
+        if self._overlay_cache_path == manifest_path:
+            return self._overlay_cache
+        import json as _json
+        import os as _os
+
+        side = _os.path.join(self.alignment_overlay_root, str(manifest_path).lstrip("/"))
+        table = None
+        if _os.path.isfile(side):
+            table = {}
+            with open(side) as f:
+                for line in f:
+                    try:
+                        r = _json.loads(line)
+                    except Exception:
+                        continue
+                    table[r["key"]] = r["alignments"]
+        self._overlay_cache_path = manifest_path
+        self._overlay_cache = table
+        return table
+
+    @staticmethod
+    def _overlay_key(data, manifest_path):
+        """Same key the distillation wrote: '<shard_id>|<audio_filepath>'.
+
+        shard_id is normalised exactly as the distillation normalised it -- some
+        manifests carry shard_id="" and those records were repaired to the
+        shard's own index. Skipping that here would silently fail to overlay
+        precisely those utterances.
+        """
+        import re as _re
+
+        sid = data.get("shard_id")
+        if not isinstance(sid, int):
+            m = _re.search(r"_(\d+)\.jsonl", str(manifest_path))
+            sid = int(m.group(1)) if m else 0
+        return f"{sid}|{data.get('audio_filepath', '')}"
+
+
     def _iter_sequential(
         self, tar_path, shard_manifest, manifest_path, rng
     ) -> Generator[tuple[dict, bytes], None, None]:
@@ -482,6 +538,7 @@ class LazyNeMoTarredIterator:
             else -1
         )
         cntr = 0
+        overlay = self._alignment_overlay(manifest_path)
         with tarfile.open(fileobj=open_best(tar_path, mode="rb"), mode="r|*") as tar:
             for idx, tar_info in enumerate(tar):
                 if idx < slice_offset:
@@ -490,6 +547,13 @@ class LazyNeMoTarredIterator:
                     break
                 try:
                     data = shard_manifest[tar_info.name]
+                    if overlay is not None:
+                        new_al = overlay.get(self._overlay_key(data, manifest_path))
+                        if new_al is not None and len(new_al) == len(data.get("alignments") or ()):
+                            # Length check mirrors the offline apply: pairing a
+                            # different word count positionally would misalign
+                            # every word in the utterance.
+                            data = {**data, "alignments": new_al}
                     raw_audio = tar.extractfile(tar_info).read()
                     yield data, raw_audio, tar_info
                     cntr += 1

@@ -86,6 +86,9 @@ class LhotseDataLoadingConfig:
     shar_path: Any = None  # str | list[str | tuple[str, float | int]] | None = None
     #  Enable this to support dataloading from JSON manifests that reference subsets of audio tar files.
     skip_missing_manifest_entries: bool = False
+    # Sidecar tree of replacement word alignments, mirroring manifest paths.
+    # Avoids copying the manifest tree to change one field.
+    alignment_overlay_root: str | None = None
     tarred_random_access: bool = False  # deprecated, replaced by: skip_missing_manifest_entries
     # 2. Batch size.
     #   a. Existing NeMo options.

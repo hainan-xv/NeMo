@@ -1476,6 +1476,7 @@ def read_nemo_manifest(config) -> tuple[CutSet, bool]:
                     config.manifest_filepath,
                     tar_paths=config.tarred_audio_filepaths,
                     skip_missing_manifest_entries=config.get("skip_missing_manifest_entries", False),
+                    alignment_overlay_root=config.get("alignment_overlay_root", None),
                     slice_length=config.get("slice_length", None),
                     **common_kwargs,
                 )
@@ -1516,6 +1517,7 @@ def read_nemo_manifest(config) -> tuple[CutSet, bool]:
                     manifest_path=manifest_path,
                     tar_paths=tar_path,
                     skip_missing_manifest_entries=config.get("skip_missing_manifest_entries", False),
+                    alignment_overlay_root=config.get("alignment_overlay_root", None),
                     slice_length=config.get("slice_length", None),
                     **common_kwargs,
                 )
