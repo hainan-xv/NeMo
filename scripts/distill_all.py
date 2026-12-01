@@ -239,6 +239,12 @@ def main():
     ap.add_argument("--frame", type=float, default=0.08)
     ap.add_argument("--delay", type=int, default=3)
     ap.add_argument("--batch-utts", type=int, default=32)
+    ap.add_argument(
+        "--max-joint-cells",
+        type=float,
+        default=1.5e6,
+        help="cap on B*T*U for the frame teacher's joint tensor (see distill_frames.plan_frame_batches)",
+    )
     ap.add_argument("--batch-samples", type=int, default=32 * 16000 * 30)
     ap.add_argument("--batch-duration", type=float, default=200.0)
     ap.add_argument("--device", default="cuda:0")

@@ -63,6 +63,32 @@ def forward_lp_frames(m, items, dev):
     return lp, tlens, tlen, ulens, tgt
 
 
+def plan_frame_batches(items, a):
+    """Split a pending list so the joint tensor cannot blow up.
+
+    The joint materialises [B, T, U+1, V]. With a FRAME-level teacher T is
+    encoder frames, ~14x more than the chunk-level T the old batch settings
+    were tuned for (a 30s utterance is ~375 frames vs ~27 chunks at chunk 14),
+    and jnt.float() plus log_softmax hold two more copies of it. Bounding
+    B*T*U directly is the only robust knob: capping utterance COUNT or audio
+    SECONDS still OOMs on a batch that happens to have long transcripts.
+    """
+    out, cur, curT, curU = [], [], 0, 0
+    for it in items:
+        T = int(len(it["audio"]) / 16000.0 / a.frame) + 1
+        U = len(it["ids"]) + 1
+        nT, nU = max(curT, T), max(curU, U)
+        if cur and (len(cur) + 1) * nT * nU > a.max_joint_cells:
+            out.append(cur)
+            cur, curT, curU = [it], T, U
+        else:
+            cur.append(it)
+            curT, curU = nT, nU
+    if cur:
+        out.append(cur)
+    return out
+
+
 def distil_batch_frames(m, items, blank_id, a, dev):
     """Frame-level counterpart of _distil_batch: one record per utterance.
 
@@ -73,6 +99,15 @@ def distil_batch_frames(m, items, blank_id, a, dev):
     """
     if not items:
         return []
+    from distill_alignments import _key, viterbi_batched
+
+    recs = []
+    for grp in plan_frame_batches(items, a):
+        recs.extend(_distil_one_frame_batch(m, grp, blank_id, a, dev))
+    return recs
+
+
+def _distil_one_frame_batch(m, items, blank_id, a, dev):
     from distill_alignments import _key, viterbi_batched
 
     lp, tlens, tlen, ulens, tgt = forward_lp_frames(m, items, dev)
@@ -104,6 +139,13 @@ def main():
         help="keep the aligner's timestamp when the teacher is within this many frames",
     )
     ap.add_argument("--batch-utts", type=int, default=32)
+    ap.add_argument(
+        "--max-joint-cells",
+        type=float,
+        default=1.5e6,
+        help="cap on B*T*U for the joint. At V=1025 that is ~6GB of logits, and float()+log_softmax "
+        "hold two more copies. The frame-level T is ~14x the chunk-level T, which is what OOM'd.",
+    )
     ap.add_argument("--batch-samples", type=int, default=32 * 16000 * 30)
     ap.add_argument("--batch-duration", type=float, default=200.0)
     ap.add_argument("--max-utts", type=int, default=0)
