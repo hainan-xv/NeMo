@@ -528,6 +528,28 @@ class LazyNeMoTarredIterator:
             sid = int(m.group(1)) if m else 0
         return f"{sid}|{data.get('audio_filepath', '')}"
 
+    def _apply_alignment_overlay(self, shard_manifest, manifest_path):
+        """Swap distilled word timings in as a shard is read.
+
+        Applied here, once per shard, because every downstream branch re-reads
+        its records out of ``shard_manifest``; swapping inside the tar loop
+        would be silently discarded.
+        """
+        overlay = self._alignment_overlay(manifest_path)
+        if overlay is None:
+            return shard_manifest
+        out = {}
+        for key, records in shard_manifest.items():
+            swapped = []
+            for data in records:
+                new_al = overlay.get(self._overlay_key(data, manifest_path))
+                # Length check mirrors the offline apply: pairing a different
+                # word count positionally would misalign every word.
+                if new_al is not None and len(new_al) == len(data.get("alignments") or ()):
+                    data = {**data, "alignments": new_al}
+                swapped.append(data)
+            out[key] = swapped
+        return out
 
     def _iter_sequential(
         self, tar_path, shard_manifest, manifest_path, rng
@@ -538,7 +560,6 @@ class LazyNeMoTarredIterator:
             else -1
         )
         cntr = 0
-        overlay = self._alignment_overlay(manifest_path)
         with tarfile.open(fileobj=open_best(tar_path, mode="rb"), mode="r|*") as tar:
             for idx, tar_info in enumerate(tar):
                 if idx < slice_offset:
@@ -547,13 +568,6 @@ class LazyNeMoTarredIterator:
                     break
                 try:
                     data = shard_manifest[tar_info.name]
-                    if overlay is not None:
-                        new_al = overlay.get(self._overlay_key(data, manifest_path))
-                        if new_al is not None and len(new_al) == len(data.get("alignments") or ()):
-                            # Length check mirrors the offline apply: pairing a
-                            # different word count positionally would misalign
-                            # every word in the utterance.
-                            data = {**data, "alignments": new_al}
                     raw_audio = tar.extractfile(tar_info).read()
                     yield data, raw_audio, tar_info
                     cntr += 1
@@ -592,6 +606,7 @@ class LazyNeMoTarredIterator:
                 )
 
             shard_manifest: dict[str, list[dict]] = groupby(basename, self.shard_id_to_manifest[sid])
+            shard_manifest = self._apply_alignment_overlay(shard_manifest, manifest_path)
             tar_path = self.shard_id_to_tar_path[sid]
 
             if self.use_ais_get_batch:
