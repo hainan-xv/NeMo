@@ -33,6 +33,7 @@ NEMO="${NEMO:-${HEH}/pretrained_models/huggingface/nvidia/nemotron-speech-stream
 CFG="${CFG:-${P}/distill/cfg/ami_only.yaml}"
 OUT="${OUT:-${P}/distill/frames_ami_viterbi.jsonl}"
 MAX_UTTS="${MAX_UTTS:-3000}"
+TOL="${TOL:-1.0}"
 ATT="${ATT:-}"
 NEMO_USERS=/lustre/fsw/portfolios/nemotron/users
 DATA_ROOT=/lustre/fsw/portfolios/llmservice/projects/llmservice_nemo_speechlm
@@ -41,7 +42,7 @@ read -r -d '' cmd <<CMDEOF || true
 export PYTHONPATH="/code/.:\${PYTHONPATH}" && cd /code \
 && python /code/scripts/distill_frames.py \
      --nemo ${NEMO} --input-cfg ${CFG} --out ${OUT} \
-     --frame 0.08 --max-utts ${MAX_UTTS} --device cuda:0 \
+     --frame 0.08 --max-utts ${MAX_UTTS} --device cuda:0 --tol-frames ${TOL} \
      --report-offset ${ATT:+--att-context ${ATT}}
 CMDEOF
 srun --container-image="${CONTAINER}" ${MOUNTS} bash -c "${cmd}"
