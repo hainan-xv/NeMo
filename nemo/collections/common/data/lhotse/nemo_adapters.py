@@ -506,7 +506,8 @@ class LazyNeMoTarredIterator:
                         r = _json.loads(line)
                     except Exception:
                         continue
-                    table[r["key"]] = r["alignments"]
+                    if "key" in r and "alignments" in r:
+                        table[r["key"]] = r["alignments"]
         self._overlay_cache_path = manifest_path
         self._overlay_cache = table
         return table
