@@ -556,7 +556,12 @@ INIT_CKPT="${INIT_CKPT:-none}"
 # script_train.py exist precisely because that drift is hard to see.
 PRETRAINED_LLM=${HEH}/pretrained_models/huggingface/Qwen/Qwen3-1.7B
 PRETRAINED_ASR=${HEH}/pretrained_models/huggingface/nvidia/nemotron-speech-streaming-en-0.6b/nemotron-speech-streaming-en-0.6b.nemo
-TRAIN_INPUT_CFG=/lustre/fsw/portfolios/nemotron/projects/nemotron_speechprod_asr/hainanx/distill/cfg/granary_v2_en_full_VITERBI.yaml
+# SAME manifests as the 5.83 control -- the Viterbi timings are swapped in as
+# each record is read, from a 200GB sidecar laid out by manifest path. No
+# 1.8TB rewritten copy. Proven byte-identical to the rewrite in
+# validate_overlay.py against the chunk-level pair.
+TRAIN_INPUT_CFG=${HEH}/data_configs/granary_v2_en_full_d0.5_b0.5_dfw_qwen_aligned.yaml
+ALIGNMENT_OVERLAY_ROOT=${MYDIR}/distill/overlay_viterbi
 VAL_MANIFEST=${HEH}/data/mcv11_en_dev_aligned/mcv11_dev_clean_pcstrip_en_2k_qwen_aligned.json
 
 # A 1-node allocation writes to a DIFFERENT EXP_NAME so an interactive probe can
@@ -673,6 +678,7 @@ echo "*******STARTING********" \
     data.dataset.num_delay_frames=${DELAY} \
     ${INIT_ARG} \
     data.train_ds.input_cfg=${TRAIN_INPUT_CFG} \
+    ++data.train_ds.alignment_overlay_root=${ALIGNMENT_OVERLAY_ROOT} \
     data.train_ds.num_workers=${NUM_WORKERS} \
     ++data.train_ds.pretokenize=${PRETOKENIZE} \
     ++data.train_ds.max_duration=${MAX_DURATION} \
