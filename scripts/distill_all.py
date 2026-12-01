@@ -122,7 +122,14 @@ def sanitize_manifest(src, dst, shard_k):
 
 def run_unit(m, entry_tmpl, man, tar, blank_id, a, dev, tmp, out, marks, stem):
     """Distil one (corpus, tar-shard) unit. Returns (utts, words, moved)."""
-    from distill_alignments import _distil_batch, _Identity, _prepare
+    if getattr(a, "teacher", "chunk") == "frame":
+        # Frame-level teacher (plain RNNTJoint): the lattice time axis is encoder
+        # frames, so the timestamps are chunk-size agnostic.
+        from distill_frames import distil_batch_frames as _distil_batch
+    else:
+        from distill_alignments import _distil_batch
+
+    from distill_alignments import _Identity, _prepare
     from omegaconf import OmegaConf
 
     from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_config
@@ -244,6 +251,14 @@ def main():
     )
     ap.add_argument("--max-units", type=int, default=0, help="0 = unlimited; >0 for a smoke run")
     ap.add_argument(
+        "--teacher",
+        choices=["chunk", "frame"],
+        default="chunk",
+        help="chunk: CHAT, posterior resolves to a 1.12s chunk. frame: nemotron plain RNNTJoint, "
+        "resolves to 80ms encoder frames so the timestamps work at any chunk size.",
+    )
+    ap.add_argument("--frame", type=float, default=0.08, help="encoder frame seconds (frame teacher)")
+    ap.add_argument(
         "--no-viterbi",
         dest="viterbi",
         action="store_false",
@@ -277,7 +292,15 @@ def main():
     a = ap.parse_args()
 
     import torch
-    from distill_alignments import _distil_batch, _prepare
+
+    if getattr(a, "teacher", "chunk") == "frame":
+        # Frame-level teacher (plain RNNTJoint): the lattice time axis is encoder
+        # frames, so the timestamps are chunk-size agnostic.
+        from distill_frames import distil_batch_frames as _distil_batch
+    else:
+        from distill_alignments import _distil_batch
+
+    from distill_alignments import _prepare
     from omegaconf import OmegaConf
 
     full = OmegaConf.load(a.input_cfg)
@@ -323,6 +346,11 @@ def main():
     dev = torch.device(a.device)
     m = ASRModel.restore_from(a.nemo, map_location=dev)
     m.eval()  # dropout/batchnorm OFF: the teacher must be deterministic
+    if getattr(m.joint, "_fuse_loss_wer", False):
+        # nemotron ships with this on; joint() would then demand lengths and
+        # return loss+WER instead of the [B,T,U,V] logits the lattice needs.
+        m.joint.set_fuse_loss_wer(False)
+        print("==> joint.fuse_loss_wer disabled (need raw logits)", flush=True)
     blank_id = m.joint.num_classes_with_blank - 1
     print(f"==> model ready, blank_id={blank_id}, chunk={a.chunk}", flush=True)
 

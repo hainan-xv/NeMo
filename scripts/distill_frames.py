@@ -63,6 +63,34 @@ def forward_lp_frames(m, items, dev):
     return lp, tlens, tlen, ulens, tgt
 
 
+def distil_batch_frames(m, items, blank_id, a, dev):
+    """Frame-level counterpart of _distil_batch: one record per utterance.
+
+    Writes the Viterbi emission frame as the word's end_time. No tolerance
+    blending with the aligner's timestamps -- mixing the two timelines is what
+    produced inverted word pairs even though the path itself is monotonic, and
+    a blended result is not the Viterbi alignment.
+    """
+    if not items:
+        return []
+    from distill_alignments import _key, viterbi_batched
+
+    lp, tlens, tlen, ulens, tgt = forward_lp_frames(m, items, dev)
+    frames = viterbi_batched(lp, tgt, tlens, tlen, blank_id)
+    recs = []
+    for i, it in enumerate(items):
+        out, mv = [], 0
+        for w, u in enumerate(it["last"]):
+            f = int(frames[i, u])
+            src = it["al"][w]
+            end_t = f * a.frame
+            if abs(end_t - float(src["end_time"])) > 1e-9:
+                mv += 1
+            out.append({"text": src["text"], "start_time": float(src["start_time"]), "end_time": round(end_t, 4)})
+        recs.append({"key": _key(it["cut"]), "alignments": out, "_moved": mv})
+    return recs
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--nemo", required=True)
