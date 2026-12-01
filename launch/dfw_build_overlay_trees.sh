@@ -29,7 +29,7 @@ export PYTHONPATH="/code/.:\${PYTHONPATH}" && cd /code \
      --parts-dir ${P}/distill/full_viterbi/parts --out-root ${P}/distill/overlay_viterbi \
 && echo '=== validate: read-with-swap vs the rewritten tree ===' \
 && python /code/scripts/validate_overlay.py --input-cfg ${CFG} \
-     --applied-root ${P}/full_manifests --overlay-root ${P}/distill/overlay_chunk \
+     --applied-root ${P}/distill/full_manifests --overlay-root ${P}/distill/overlay_chunk \
      --num-units 12 --max-cuts 4000
 CMDEOF
 srun --container-image="${CONTAINER}" ${MOUNTS} bash -c "${cmd}"
