@@ -20,6 +20,30 @@ def cut_key(c):
     return getattr(c, "id", None)
 
 
+def _align_of(d):
+    """Pull out just the word timings, which is what the swap changes."""
+    for sup in d.get("supervisions") or []:
+        if sup.get("alignment"):
+            return sup["alignment"]
+    cust = d.get("custom") or {}
+    return cust.get("alignments", d.get("alignments", "<none found>"))
+
+
+def scrub(o):
+    """Drop raw audio so the comparison is about metadata, and printable.
+
+    Both sides read the same tar member, so the bytes are identical by
+    construction; carrying them makes the dicts huge and unserialisable.
+    """
+    if isinstance(o, bytes):
+        return f"<{len(o)} bytes>"
+    if isinstance(o, dict):
+        return {k: scrub(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [scrub(v) for v in o]
+    return o
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--input-cfg", required=True)
@@ -74,12 +98,12 @@ def main():
                 diff_cuts += 1
                 examples.append(f"length mismatch at cut {n} in {man}")
                 break
-            da, db = ta.to_dict(), tb.to_dict()
+            da, db = scrub(ta.to_dict()), scrub(tb.to_dict())
             if da != db:
                 diff_cuts += 1
                 if len(examples) < 5:
                     examples.append(
-                        f"{cut_key(ta)} in {man}\n  truth={json.dumps(da)[:600]}\n  swap ={json.dumps(db)[:600]}"
+                        f"{cut_key(ta)} in {man}\n  truth={json.dumps(_align_of(da))[:700]}\n  swap ={json.dumps(_align_of(db))[:700]}"
                     )
             n += 1
         checked_cuts += n
