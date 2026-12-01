@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Distil word end-times from a FRAME-LEVEL RNN-T (nemotron), not a chunked one.
+
+WHY. The CHAT teacher's joint chunks internally, so its posterior resolves only
+to a chunk (1.12s at chunk 14) and the rewritten timestamps are chunk-14
+artefacts -- unusable for multi-chunk training. nemotron-speech-streaming is a
+plain RNNTJoint: its time axis is ENCODER FRAMES (subsampling 8 x 10ms = 80ms),
+14x finer, and the resulting timestamps are chunk-size agnostic. They are a
+drop-in replacement for the forced aligner's, so the dataset's own delay and
+chunking rules apply on top unchanged.
+
+WHAT IS WRITTEN. end_time = argmax_frame * frame_sec -- the frame at which the
+teacher emits the word's last token. No delay subtraction and no chunk-centre
+snapping: both would bake one operating point into the data, which is the thing
+we are trying to get rid of.
+
+CAVEAT worth measuring, not assuming: an RNN-T is free to emit late (nothing in
+the loss penalises delay -- that is why FastEmit exists), so the teacher's frame
+is not the acoustic end. --report-offset prints the median (teacher - aligner)
+lag so a systematic component can be seen and, if wanted, subtracted.
+"""
+import argparse
+import json
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import torch  # noqa: E402
+
+
+def forward_lp_frames(m, items, dev):
+    """Model forward for a batch -> log-probs over FRAMES, plus valid lengths."""
+    import numpy as np
+
+    B = len(items)
+    lens = [len(it["audio"]) for it in items]
+    sig = torch.zeros(B, max(lens), dtype=torch.float32, device=dev)
+    for i, it in enumerate(items):
+        sig[i, : lens[i]] = torch.from_numpy(np.asarray(it["audio"])).to(dev)
+    slen = torch.tensor(lens, dtype=torch.long, device=dev)
+
+    ulens = [len(it["ids"]) for it in items]
+    tgt = torch.zeros(B, max(ulens), dtype=torch.long, device=dev)
+    for i, it in enumerate(items):
+        tgt[i, : ulens[i]] = torch.tensor(it["ids"], dtype=torch.long, device=dev)
+    tlen = torch.tensor(ulens, dtype=torch.long, device=dev)
+
+    with torch.no_grad():
+        enc, enc_len = m.forward(input_signal=sig, input_signal_length=slen)
+        decd, _, _ = m.decoder(targets=tgt, target_length=tlen)
+        jnt = m.joint(encoder_outputs=enc, decoder_outputs=decd)
+        lp = torch.log_softmax(jnt.float(), dim=-1)
+
+    # A plain RNNTJoint does NOT chunk, so the joint's time axis is encoder
+    # frames and enc_len is the right per-utterance length. (The CHAT joint
+    # chunks internally and exposes num_chunks_per_utterance instead; using
+    # enc_len there would index ~chunk_size times past the end.)
+    ncu = getattr(m.joint, "num_chunks_per_utterance", None)
+    tlens = enc_len if ncu is None else ncu
+    tlens = tlens.to(lp.device).long().clamp(max=lp.shape[1])
+    return lp, tlens, tlen, ulens, tgt
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--nemo", required=True)
+    ap.add_argument("--input-cfg", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--frame", type=float, default=0.08, help="encoder frame seconds (subsampling x stride)")
+    ap.add_argument(
+        "--tol-frames",
+        type=float,
+        default=1.0,
+        help="keep the aligner's timestamp when the teacher is within this many frames",
+    )
+    ap.add_argument("--batch-utts", type=int, default=32)
+    ap.add_argument("--batch-samples", type=int, default=32 * 16000 * 30)
+    ap.add_argument("--batch-duration", type=float, default=200.0)
+    ap.add_argument("--max-utts", type=int, default=0)
+    ap.add_argument("--num-workers", type=int, default=1)
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--att-context", default="", help="e.g. '70,13'; empty = leave the model as restored")
+    ap.add_argument("--report-offset", action="store_true")
+    a = ap.parse_args()
+
+    from distill_alignments import MAX_NUMBA_U1, _Identity, _key, _prepare, forward_backward, forward_backward_batched
+    from omegaconf import OmegaConf
+
+    from nemo.collections.asr.models import ASRModel
+    from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_config
+
+    dev = torch.device(a.device)
+    m = ASRModel.restore_from(a.nemo, map_location=dev)
+    m.eval()  # dropout/batchnorm OFF -- the teacher must be deterministic
+    if a.att_context:
+        ctx = [int(x) for x in a.att_context.split(",")]
+        m.encoder.set_default_att_context_size(ctx)
+        print(f"==> att_context_size set to {ctx}", flush=True)
+    blank_id = m.joint.num_classes_with_blank - 1
+    print(f"==> teacher ready, blank_id={blank_id}, frame={a.frame}s", flush=True)
+
+    cfg = OmegaConf.create(
+        {
+            "input_cfg": OmegaConf.load(a.input_cfg)[0]["input_cfg"],
+            "sample_rate": 16000,
+            "shuffle": False,
+            "num_workers": a.num_workers,
+            "batch_duration": a.batch_duration,
+            "use_bucketing": False,
+            "drop_last": False,
+            "force_finite": True,
+            "skip_missing_manifest_entries": True,
+        }
+    )
+    dl = get_lhotse_dataloader_from_config(cfg, global_rank=0, world_size=1, dataset=_Identity())
+
+    n = words = moved = 0
+    offs = []
+    t0 = time.time()
+
+    def run(items, fo):
+        nonlocal n, words, moved
+        if not items:
+            return
+        longs = [it for it in items if len(it["ids"]) + 1 > MAX_NUMBA_U1]
+        short = [it for it in items if len(it["ids"]) + 1 <= MAX_NUMBA_U1]
+        for grp, batched in ((short, True), (longs, False)):
+            if not grp:
+                continue
+            lp, tlens, tlen, ulens, tgt = forward_lp_frames(m, grp, dev)
+            if batched:
+                post, _ = forward_backward_batched(lp, tgt, tlens, tlen, blank_id)
+                posts = [post[i, : int(tlens[i]), : ulens[i]] for i in range(len(grp))]
+            else:
+                posts = []
+                for i in range(len(grp)):
+                    T = int(tlens[i])
+                    p, _ = forward_backward(lp[i, :T, : ulens[i] + 1], tgt[i, : ulens[i]], blank_id)
+                    posts.append(p)
+            for it, pu in zip(grp, posts):
+                if pu is None:
+                    continue
+                out, mv = [], 0
+                for w, u in enumerate(it["last"]):
+                    f_model = int(pu[:, u].argmax())
+                    src = it["al"][w]
+                    f_align = float(src["end_time"]) / a.frame
+                    offs.append(f_model - f_align)
+                    if abs(f_model - f_align) <= a.tol_frames:
+                        end_t = float(src["end_time"])
+                    else:
+                        end_t = f_model * a.frame
+                        mv += 1
+                    out.append(
+                        {"text": src["text"], "start_time": float(src["start_time"]), "end_time": round(end_t, 4)}
+                    )
+                fo.write(json.dumps({"key": _key(it["cut"]), "alignments": out, "_moved": mv}) + "\n")
+                words += len(out)
+                moved += mv
+                n += 1
+
+    with open(a.out, "w") as fo:
+        pend = []
+        for cuts in dl:
+            for cut in cuts:
+                item = _prepare(m, cut, a)
+                if item is None:
+                    continue
+                pend.append(item)
+                pad = max(len(x["audio"]) for x in pend) * len(pend)
+                if len(pend) >= a.batch_utts or pad >= a.batch_samples:
+                    run(pend, fo)
+                    pend = []
+                if a.max_utts and n >= a.max_utts:
+                    break
+            if a.max_utts and n >= a.max_utts:
+                break
+        if pend:
+            run(pend, fo)
+
+    el = time.time() - t0
+    print(f"RESULT utts={n} words={words} moved={moved/max(words,1):.4f}")
+    print(f"RESULT elapsed_s={el:.1f} utts_per_s={n/max(el,1e-9):.2f}")
+    if a.report_offset and offs:
+        offs.sort()
+        q = lambda p: offs[min(len(offs) - 1, int(p * len(offs)))]  # noqa: E731
+        print(
+            f"RESULT offset_frames p10={q(.10):+.2f} median={q(.50):+.2f} p90={q(.90):+.2f} "
+            f"mean={sum(offs)/len(offs):+.2f}  (teacher frame - aligner frame; "
+            f"a constant positive median is RNN-T emission lag, not aligner error)"
+        )
+
+
+if __name__ == "__main__":
+    main()
