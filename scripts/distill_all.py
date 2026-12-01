@@ -244,6 +244,13 @@ def main():
     )
     ap.add_argument("--max-units", type=int, default=0, help="0 = unlimited; >0 for a smoke run")
     ap.add_argument(
+        "--no-viterbi",
+        dest="viterbi",
+        action="store_false",
+        help="use marginal argmax instead of a Viterbi best path (comparison only; not a path)",
+    )
+    ap.set_defaults(viterbi=True)
+    ap.add_argument(
         "--num-workers",
         type=int,
         default=1,

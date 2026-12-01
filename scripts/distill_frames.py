@@ -85,7 +85,7 @@ def main():
     ap.add_argument("--report-offset", action="store_true")
     a = ap.parse_args()
 
-    from distill_alignments import MAX_NUMBA_U1, _Identity, _key, _prepare, forward_backward, forward_backward_batched
+    from distill_alignments import MAX_NUMBA_U1, _Identity, _key, _prepare, viterbi_batched
     from omegaconf import OmegaConf
 
     from nemo.collections.asr.models import ASRModel
@@ -133,25 +133,20 @@ def main():
             return
         longs = [it for it in items if len(it["ids"]) + 1 > MAX_NUMBA_U1]
         short = [it for it in items if len(it["ids"]) + 1 <= MAX_NUMBA_U1]
-        for grp, batched in ((short, True), (longs, False)):
+        for grp in (short, longs):
             if not grp:
                 continue
             lp, tlens, tlen, ulens, tgt = forward_lp_frames(m, grp, dev)
-            if batched:
-                post, _ = forward_backward_batched(lp, tgt, tlens, tlen, blank_id)
-                posts = [post[i, : int(tlens[i]), : ulens[i]] for i in range(len(grp))]
-            else:
-                posts = []
-                for i in range(len(grp)):
-                    T = int(tlens[i])
-                    p, _ = forward_backward(lp[i, :T, : ulens[i] + 1], tgt[i, : ulens[i]], blank_id)
-                    posts.append(p)
-            for it, pu in zip(grp, posts):
-                if pu is None:
-                    continue
+            # BEST PATH, not per-token marginal argmax. Independent argmaxes of
+            # the marginals need not lie on any single path, which produced
+            # 0.87% inverted word pairs; a Viterbi path is monotonic by
+            # construction. viterbi_batched has no U+1<=1024 limit (it is torch,
+            # not the numba kernels), so long utterances need no separate path.
+            frames = viterbi_batched(lp, tgt, tlens, tlen, blank_id)
+            for i, it in enumerate(grp):
                 out, mv = [], 0
                 for w, u in enumerate(it["last"]):
-                    f_model = int(pu[:, u].argmax())
+                    f_model = int(frames[i, u])
                     src = it["al"][w]
                     f_align = float(src["end_time"]) / a.frame
                     offs.append(f_model - f_align)

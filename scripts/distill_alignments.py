@@ -184,6 +184,78 @@ def forward_backward_batched(lp, labels, inp_lens, lab_lens, blank_id):
     return post, logZ
 
 
+def viterbi_batched(lp, labels, inp_lens, lab_lens, blank_id):
+    """Best path through the RNN-T lattice: the frame each token is emitted at.
+
+    Returns [B, U] int64 emission frames, monotonically non-decreasing BY
+    CONSTRUCTION -- a path visits (t,u) in order, so token u+1 can never be
+    emitted before token u.
+
+    This replaces taking argmax of the per-token MARGINAL independently, which
+    is what the first implementation did. Marginals are summed over all paths,
+    so their independent argmaxes need not correspond to any single path: on AMI
+    0.87% of adjacent word pairs came out inverted (word u+1 ending before word
+    u). Quantising to 1.12s chunks hid almost all of it (0.041% survived at
+    chunk 14) but it grows as chunks shrink -- 0.355% at chunk 2 -- which is
+    exactly the regime multi-chunk training needs.
+
+    Transitions, scored from lp[b,t,u,:]:
+        blank:  (t,u) -> (t+1,u)
+        label:  (t,u) -> (t,u+1)   <- token u is emitted AT FRAME t
+    """
+    B, T, U1, _ = lp.shape
+    U = U1 - 1
+    dev = lp.device
+    blank = lp[..., blank_id]  # [B,T,U1]
+    if U:
+        lab = lp[:, :, :U, :].gather(3, labels.long().view(B, 1, U, 1).expand(B, T, U, 1)).squeeze(3)
+    else:
+        return torch.zeros(B, 0, dtype=torch.long, device=dev)
+
+    delta = torch.full((B, T, U1), NEG, device=dev, dtype=torch.float32)
+    delta[:, 0, 0] = 0.0
+    # 1 = arrived by emitting a label, 0 = by a blank. Only the label edges
+    # carry token timing, so this is all the traceback needs.
+    bp = torch.zeros((B, T, U1), device=dev, dtype=torch.uint8)
+
+    for d in range(1, T + U):
+        t0, t1 = max(0, d - U), min(T - 1, d)
+        t = torch.arange(t0, t1 + 1, device=dev)
+        u = d - t
+        ok = (u >= 0) & (u <= U)
+        t, u = t[ok], u[ok]
+        if t.numel() == 0:
+            continue
+        tm1 = (t - 1).clamp(min=0)
+        um1 = (u - 1).clamp(min=0)
+        from_blank = torch.where(
+            (t > 0).unsqueeze(0), delta[:, tm1, u] + blank[:, tm1, u], torch.full((B, t.numel()), NEG, device=dev)
+        )
+        from_label = torch.where(
+            (u > 0).unsqueeze(0), delta[:, t, um1] + lab[:, t, um1], torch.full((B, t.numel()), NEG, device=dev)
+        )
+        took = from_label > from_blank
+        delta[:, t, u] = torch.where(took, from_label, from_blank)
+        bp[:, t, u] = took.to(torch.uint8)
+
+    # Traceback, vectorised across the batch: every utterance steps together,
+    # so this costs T+U small ops rather than a Python loop per utterance.
+    out = torch.zeros(B, U, dtype=torch.long, device=dev)
+    bi = torch.arange(B, device=dev)
+    t = (inp_lens.to(dev).long() - 1).clamp(min=0)
+    u = lab_lens.to(dev).long().clamp(max=U)
+    for _ in range(T + U + 1):
+        alive = (t > 0) | (u > 0)
+        if not bool(alive.any()):
+            break
+        took = (bp[bi, t, u] == 1) & alive
+        if bool(took.any()):
+            out[bi[took], (u[took] - 1).clamp(min=0)] = t[took]
+        u = torch.where(took, (u - 1).clamp(min=0), u)
+        t = torch.where(alive & ~took, (t - 1).clamp(min=0), t)
+    return out
+
+
 def words_from_tokens(tokenizer, ids):
     """Index of each word's LAST token -- CHAT emits a word at its final chunk."""
     try:
@@ -211,6 +283,14 @@ def main():
     ap.add_argument("--batch-duration", type=float, default=200.0)
     ap.add_argument("--max-utts", type=int, default=0, help="0 = all; >0 for a smoke run")
     ap.add_argument("--batch-utts", type=int, default=32, help="utterances per model forward")
+    ap.add_argument(
+        "--no-viterbi",
+        dest="viterbi",
+        action="store_false",
+        help="use argmax of the per-token marginal instead of a Viterbi best path. Kept only for "
+        "comparison: marginal argmaxes are not a path and can be non-monotonic.",
+    )
+    ap.set_defaults(viterbi=True)
     ap.add_argument(
         "--epochs",
         type=int,
@@ -308,47 +388,50 @@ def main():
                     return
 
         for _epoch in range(max(1, a.epochs)):
-          if done or (only is not None and len(emitted) >= len(only)):
-              break
-          print(f"==> pass {_epoch}: {0 if only is None else len(emitted)}/"
-                f"{0 if only is None else len(only)} covered", flush=True)
-          for cuts in dl:
-            for cut in cuts:
-                seen += 1
-                k = _key(cut)
-                # Shard by a STABLE HASH OF THE KEY, not by stream position.
-                # Lhotse multiplexes its sources (and a corpus's tar shards)
-                # at random, so a key's position varies between passes: with
-                # positional sharding the same key lands in different shards on
-                # different passes, no shard can tell whether another already
-                # covered it, and coverage is a random subset. Hashing the key
-                # pins each utterance to one shard for all time, which makes
-                # per-shard dedup global and coverage reproducible.
-                if a.num_shards > 1 and _shard_of(k, a.num_shards) != a.shard_index:
-                    continue
-                if only is not None:
-                    if k not in only or k in emitted:
-                        continue
-                    emitted.add(k)
-                item = _prepare(m, cut, a)
-                if item is None:
-                    continue
-                pending.append(item)
-                # Bound BOTH the count and the padded audio, so one long
-                # utterance cannot blow up a batch of short ones.
-                pad_samples = max(len(x["audio"]) for x in pending) * len(pending)
-                if only is not None and len(emitted) >= len(only):
-                    _flush(pending)
-                    pending = []
-                    done = True
-                    break
-                if len(pending) >= a.batch_utts or pad_samples >= a.batch_samples:
-                    _flush(pending)
-                    pending = []
-                    if done:
-                        break
-            if done:
+            if done or (only is not None and len(emitted) >= len(only)):
                 break
+            print(
+                f"==> pass {_epoch}: {0 if only is None else len(emitted)}/"
+                f"{0 if only is None else len(only)} covered",
+                flush=True,
+            )
+            for cuts in dl:
+                for cut in cuts:
+                    seen += 1
+                    k = _key(cut)
+                    # Shard by a STABLE HASH OF THE KEY, not by stream position.
+                    # Lhotse multiplexes its sources (and a corpus's tar shards)
+                    # at random, so a key's position varies between passes: with
+                    # positional sharding the same key lands in different shards on
+                    # different passes, no shard can tell whether another already
+                    # covered it, and coverage is a random subset. Hashing the key
+                    # pins each utterance to one shard for all time, which makes
+                    # per-shard dedup global and coverage reproducible.
+                    if a.num_shards > 1 and _shard_of(k, a.num_shards) != a.shard_index:
+                        continue
+                    if only is not None:
+                        if k not in only or k in emitted:
+                            continue
+                        emitted.add(k)
+                    item = _prepare(m, cut, a)
+                    if item is None:
+                        continue
+                    pending.append(item)
+                    # Bound BOTH the count and the padded audio, so one long
+                    # utterance cannot blow up a batch of short ones.
+                    pad_samples = max(len(x["audio"]) for x in pending) * len(pending)
+                    if only is not None and len(emitted) >= len(only):
+                        _flush(pending)
+                        pending = []
+                        done = True
+                        break
+                    if len(pending) >= a.batch_utts or pad_samples >= a.batch_samples:
+                        _flush(pending)
+                        pending = []
+                        if done:
+                            break
+                if done:
+                    break
         if pending and not done:
             _flush(pending)
         if done:
@@ -424,11 +507,18 @@ def _prepare(m, cut, a):
     return {"cut": cut, "al": al, "ids": ids, "last": last, "audio": audio}
 
 
-def _assign(item, post_u, T, a):
-    """Turn one utterance's posteriors into rewritten word timestamps."""
+def _assign(item, tmod, T, a):
+    """Rewrite one utterance's word timestamps from per-token time indices.
+
+    `tmod[u]` is the chunk token u is emitted at -- from a Viterbi best path by
+    default, or from argmax of the per-token marginal under --no-viterbi. The
+    two are NOT equivalent: marginals are summed over all paths, so their
+    independent argmaxes need not lie on any single path and can come out
+    non-monotonic.
+    """
     out, moved = [], 0
     for w, u in enumerate(item["last"]):
-        t_model = int(post_u[:, u].argmax())
+        t_model = int(tmod[u])
         src = item["al"][w]
         t_align = int((float(src["end_time"]) / a.frame + a.delay) // a.chunk)
         t_align = max(0, min(T - 1, t_align))
@@ -480,13 +570,18 @@ def _forward_lp(m, items, dev):
 
 
 def _distil_long(m, it, blank_id, a, dev):
-    """One over-long utterance through the Python forward-backward."""
-    lp, tlens, _, ulens, tgt = _forward_lp(m, [it], dev)
+    """One over-long utterance (U+1 > 1024, beyond the numba kernels' limit)."""
+    lp, tlens, tlen, ulens, tgt = _forward_lp(m, [it], dev)
     Ti = int(tlens[0])
-    post, _ = forward_backward(lp[0, :Ti, : ulens[0] + 1], tgt[0, : ulens[0]], blank_id)
-    if post is None:
-        return None
-    return _assign(it, post, Ti, a)
+    if getattr(a, "viterbi", True):
+        # Pure torch, so the threads-per-block limit does not apply here.
+        tmod = viterbi_batched(lp, tgt, tlens, tlen, blank_id)[0]
+    else:
+        post, _ = forward_backward(lp[0, :Ti, : ulens[0] + 1], tgt[0, : ulens[0]], blank_id)
+        if post is None:
+            return None
+        tmod = post.argmax(0)
+    return _assign(it, tmod, Ti, a)
 
 
 def _distil_batch(m, items, blank_id, a, dev):
@@ -508,12 +603,19 @@ def _distil_batch(m, items, blank_id, a, dev):
         return []
 
     lp, tlens, tlen, ulens, tgt = _forward_lp(m, items, dev)
-    post, _ = forward_backward_batched(lp, tgt, tlens, tlen, blank_id)
+    if getattr(a, "viterbi", True):
+        # Best path: monotonic by construction, so word u+1 can never be
+        # assigned to an earlier chunk than word u.
+        tmod = viterbi_batched(lp, tgt, tlens, tlen, blank_id)
+        per = [tmod[i] for i in range(len(items))]
+    else:
+        post, _ = forward_backward_batched(lp, tgt, tlens, tlen, blank_id)
+        per = [post[i, : int(tlens[i]), : ulens[i]].argmax(0) for i in range(len(items))]
 
     recs = []
     for i, it in enumerate(items):
         Ti = int(tlens[i])
-        recs.append(_assign(it, post[i, :Ti, : ulens[i]], Ti, a))
+        recs.append(_assign(it, per[i], Ti, a))
     return recs
 
 
