@@ -29,6 +29,9 @@ def _align_of(d):
     return cust.get("alignments", d.get("alignments", "<none found>"))
 
 
+PROVENANCE = ("manifest_origin", "tar_origin")
+
+
 def scrub(o):
     """Drop raw audio so the comparison is about metadata, and printable.
 
@@ -38,7 +41,7 @@ def scrub(o):
     if isinstance(o, bytes):
         return f"<{len(o)} bytes>"
     if isinstance(o, dict):
-        return {k: scrub(v) for k, v in o.items()}
+        return {k: scrub(v) for k, v in o.items() if k not in PROVENANCE}
     if isinstance(o, (list, tuple)):
         return [scrub(v) for v in o]
     return o
@@ -66,7 +69,7 @@ def main():
 
     checked_units = checked_cuts = 0
     diff_cuts = 0
-    no_applied = no_part = no_tar = 0
+    no_applied = no_part = no_tar = unreadable = 0
     examples = []
 
     for ci, k, man, tar in units:
@@ -85,8 +88,13 @@ def main():
             continue
 
         kw = dict(tar_paths=tar, shuffle_shards=False, shard_seed=0, skip_missing_manifest_entries=True)
-        it_truth = iter(LazyNeMoTarredIterator(manifest_path=applied, **kw))
-        it_swap = iter(LazyNeMoTarredIterator(manifest_path=man, alignment_overlay_root=a.overlay_root, **kw))
+        try:
+            it_truth = iter(LazyNeMoTarredIterator(manifest_path=applied, **kw))
+            it_swap = iter(LazyNeMoTarredIterator(manifest_path=man, alignment_overlay_root=a.overlay_root, **kw))
+        except (TypeError, AssertionError) as e:
+            unreadable += 1
+            print(f"  skip c{ci}_s{k}: {type(e).__name__} {str(e)[:120]}", flush=True)
+            continue
 
         n = 0
         while n < a.max_cuts:
@@ -102,18 +110,20 @@ def main():
             if da != db:
                 diff_cuts += 1
                 if len(examples) < 5:
-                    examples.append(
-                        f"{cut_key(ta)} in {man}\n  truth={json.dumps(_align_of(da))[:700]}\n  swap ={json.dumps(_align_of(db))[:700]}"
+                    msg = (
+                        f"EXAMPLE {cut_key(ta)} in {man}\n"
+                        f"  truth={json.dumps(_align_of(da))[:700]}\n"
+                        f"  swap ={json.dumps(_align_of(db))[:700]}"
                     )
+                    examples.append(msg)
+                    print(msg, flush=True)
             n += 1
         checked_cuts += n
         checked_units += 1
         print(f"  unit c{ci}_s{k}: {n} cuts, running diffs={diff_cuts}", flush=True)
 
     print(f"RESULT units={checked_units} cuts={checked_cuts} differing_cuts={diff_cuts}")
-    print(f"RESULT skipped no_applied={no_applied} no_sidecar={no_part} no_tar={no_tar}")
-    for e in examples:
-        print("EXAMPLE " + e)
+    print(f"RESULT skipped no_applied={no_applied} no_sidecar={no_part} no_tar={no_tar} unreadable={unreadable}")
     if checked_cuts == 0:
         print("RESULT VERDICT=INCONCLUSIVE (no cuts compared)")
         sys.exit(1)

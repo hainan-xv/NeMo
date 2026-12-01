@@ -175,3 +175,23 @@ def test_blank_shard_id_is_repaired(tmp_path):
     )
     assert len(cuts) == 2
     assert sorted(_alignments(c) for c in cuts) == sorted(new_timings.values())
+
+
+def test_validator_comparison_ignores_provenance(dataset):
+    """The cluster validator must not call the two arms different just because
+    they read from different manifest paths -- that alone would report a 100%
+    mismatch and hide whether the timings actually agree."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "validate_overlay", Path(__file__).parents[3] / "scripts" / "validate_overlay.py"
+    )
+    vo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vo)
+
+    truth = _read(dataset["rewritten"], dataset["tar"])
+    swapped = _read(dataset["man"], dataset["tar"], dataset["overlay_root"])
+    for a, b in zip(truth, swapped):
+        da, db = vo.scrub(a.to_dict()), vo.scrub(b.to_dict())
+        assert "manifest_origin" not in da.get("custom", {})
+        assert da == db, f"{vo._align_of(da)} vs {vo._align_of(db)}"
