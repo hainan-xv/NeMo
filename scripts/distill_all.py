@@ -257,7 +257,6 @@ def main():
         help="chunk: CHAT, posterior resolves to a 1.12s chunk. frame: nemotron plain RNNTJoint, "
         "resolves to 80ms encoder frames so the timestamps work at any chunk size.",
     )
-    ap.add_argument("--frame", type=float, default=0.08, help="encoder frame seconds (frame teacher)")
     ap.add_argument(
         "--no-viterbi",
         dest="viterbi",

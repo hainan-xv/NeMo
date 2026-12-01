@@ -73,7 +73,12 @@ export PYTHONPATH="/code/.:\${PYTHONPATH}" \
        --device cuda:0 > ${OUTDIR}/logs/slice${JOB_INDEX}_g\$g.log 2>&1 & \
    done; wait; \
    echo "=== slice ${JOB_INDEX} ==="; \
-   grep -ahE '^RESULT|^==> slice' ${OUTDIR}/logs/slice${JOB_INDEX}_g*.log | tail -8
+   grep -ahE '^RESULT|^==> slice' ${OUTDIR}/logs/slice${JOB_INDEX}_g*.log | tail -8; \
+   if ! grep -qhE '^RESULT' ${OUTDIR}/logs/slice${JOB_INDEX}_g*.log; then \
+     echo "ERROR: no worker produced a RESULT -- every worker in this slice died"; \
+     grep -ahE 'Error|Traceback|argparse' ${OUTDIR}/logs/slice${JOB_INDEX}_g*.log | tail -5; \
+     exit 1; \
+   fi
 CMDEOF
 
 srun --container-image="${CONTAINER}" ${MOUNTS} bash -c "${cmd}"
