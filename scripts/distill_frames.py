@@ -98,6 +98,13 @@ def main():
         ctx = [int(x) for x in a.att_context.split(",")]
         m.encoder.set_default_att_context_size(ctx)
         print(f"==> att_context_size set to {ctx}", flush=True)
+    # This checkpoint ships with fuse_loss_wer enabled, which makes joint()
+    # demand encoder/target lengths and return loss+WER instead of the
+    # [B,T,U,V] logits the forward-backward needs. Turn it off for inference.
+    if getattr(m.joint, "_fuse_loss_wer", False):
+        m.joint.set_fuse_loss_wer(False)
+        print("==> joint.fuse_loss_wer disabled (need raw logits, not loss/WER)", flush=True)
+
     blank_id = m.joint.num_classes_with_blank - 1
     print(f"==> teacher ready, blank_id={blank_id}, frame={a.frame}s", flush=True)
 
