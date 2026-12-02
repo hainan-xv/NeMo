@@ -60,7 +60,9 @@ def describe(name, gaps, frame):
         f"  {name:<10} n={len(gaps):>9}  mean={statistics.fmean(gaps):+6.2f}f "
         f"({statistics.fmean(gaps)*frame*1000:+6.0f}ms)  median={pct(gaps,50):+5.1f}f  "
         f"p10={pct(gaps,10):+5.1f}f  p90={pct(gaps,90):+5.1f}f  "
-        f"late%={100*sum(1 for g in gaps if g>0)/len(gaps):5.1f}"
+        f"late%={100*sum(1 for g in gaps if g>0)/len(gaps):5.1f} "
+        f"same%={100*sum(1 for g in gaps if g==0)/len(gaps):5.1f} "
+        f"early%={100*sum(1 for g in gaps if g<0)/len(gaps):5.1f}"
     )
 
 
