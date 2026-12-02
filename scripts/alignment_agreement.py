@@ -47,22 +47,36 @@ def main():
     ap.add_argument("--name-b", default="B")
     ap.add_argument("--frame", type=float, default=0.08)
     ap.add_argument("--delay", type=int, default=3)
+    ap.add_argument(
+        "--shift-b-frames",
+        type=float,
+        default=0.0,
+        help="add N frames to every B timestamp before binning. B (the frame-level "
+        "teacher) sits ~1 frame earlier than A; at chunk 14 that is invisible but "
+        "at chunk 1 it is a whole chunk, so this measures whether a constant "
+        "offset closes the gap.",
+    )
     a = ap.parse_args()
 
     orig = load_manifest(a.manifest)
     A, B = load(a.a), load(a.b)
     keys = [k for k in (set(A) & set(B) & set(orig)) if len(A[k]) == len(B[k]) == len(orig[k])]
+    if a.shift_b_frames:
+        print(f"[{a.name_b} shifted by {a.shift_b_frames:+g} frame(s) = {a.shift_b_frames*a.frame*1000:+.0f} ms]")
     print(f"utterances compared: {len(keys)}  " f"({a.name_a}={len(A)} {a.name_b}={len(B)} orig={len(orig)})")
 
-    def ch(e, C):
-        return int((float(e) / a.frame + a.delay) // C)
+    def ch(e, C, shift=0.0):
+        return int((float(e) / a.frame + a.delay + shift) // C)
+
+    def chb(e, C):
+        return ch(e, C, a.shift_b_frames)
 
     print(f"\n{'chunk':<8}{'span':<9}{'A=B':>9}{'A=orig':>9}{'B=orig':>9}{'all three':>11}")
     for C in (2, 7, 14, 28, 42):
         n = ab = ao = bo = all3 = 0
         for k in keys:
             for wa, wb, wo in zip(A[k], B[k], orig[k]):
-                ca, cb, co = ch(wa["end_time"], C), ch(wb["end_time"], C), ch(wo["end_time"], C)
+                ca, cb, co = ch(wa["end_time"], C), chb(wb["end_time"], C), ch(wo["end_time"], C)
                 n += 1
                 ab += ca == cb
                 ao += ca == co
@@ -77,7 +91,7 @@ def main():
     d = collections.Counter()
     for k in keys:
         for wa, wb in zip(A[k], B[k]):
-            d[max(-3, min(3, ch(wb["end_time"], 14) - ch(wa["end_time"], 14)))] += 1
+            d[max(-3, min(3, chb(wb["end_time"], 14) - ch(wa["end_time"], 14)))] += 1
     tot = sum(d.values())
     print(f"\nchunk-14 disagreement, {a.name_b} minus {a.name_a} (negative = {a.name_b} earlier):")
     for s in sorted(d):

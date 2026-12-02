@@ -25,6 +25,6 @@ read -r -d '' cmd <<CMDEOF || true
 export PYTHONPATH="/code/.:\${PYTHONPATH}" && cd /code \
 && python /code/scripts/alignment_agreement_sweep.py --input-cfg ${CFG} \
      --chat-parts ${P}/distill/full/parts --vit-parts ${P}/distill/full_viterbi/parts \
-     --max-corpora 12
+     --max-corpora 12 --shifts 0,1,2
 CMDEOF
 srun --container-image="${CONTAINER}" ${MOUNTS} bash -c "${cmd}"
