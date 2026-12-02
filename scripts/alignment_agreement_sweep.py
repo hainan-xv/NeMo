@@ -30,6 +30,7 @@ def main():
     ap.add_argument("--chat-parts", required=True)
     ap.add_argument("--vit-parts", required=True)
     ap.add_argument("--max-corpora", type=int, default=12)
+    ap.add_argument("--shifts", default="0", help="comma-separated frame offsets added to the VIT side")
     a = ap.parse_args()
 
     import yaml
@@ -52,24 +53,30 @@ def main():
     here = os.path.dirname(os.path.abspath(__file__))
     for ci in sorted(seen)[: a.max_corpora]:
         k, man, p1, p2 = seen[ci]
-        print(f"\n{'='*78}\n### c{ci}_s{k}  {corpus_name(man)}\n{'='*78}", flush=True)
-        subprocess.run(
-            [
-                sys.executable,
-                os.path.join(here, "alignment_agreement.py"),
-                "--manifest",
-                man,
-                "--a",
-                p1,
-                "--b",
-                p2,
-                "--name-a",
-                "CHAT",
-                "--name-b",
-                "VIT",
-            ],
-            check=False,
-        )
+        for sh in a.shifts.split(","):
+            print(
+                f"\n{'='*78}\n### c{ci}_s{k}  {corpus_name(man)}  shift={sh}\n{'='*78}",
+                flush=True,
+            )
+            subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(here, "alignment_agreement.py"),
+                    "--manifest",
+                    man,
+                    "--a",
+                    p1,
+                    "--b",
+                    p2,
+                    "--name-a",
+                    "CHAT",
+                    "--name-b",
+                    "VIT",
+                    "--shift-b-frames",
+                    sh,
+                ],
+                check=False,
+            )
 
 
 if __name__ == "__main__":
