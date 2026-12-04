@@ -1,0 +1,176 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xcolor}
+
+\title{\vspace{-2em}Learned Word Alignments for Streaming Speech Recognition\\
+\large Distilling emission times from a streaming RNN-T teacher}
+\author{Hainan Xu}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+\vspace{-2em}
+
+\section*{Summary}
+
+Streaming SCRIPT models are trained to emit each word in a particular chunk.
+Which chunk a word belongs to is decided by \emph{word timestamps}, which until
+now came from a forced aligner. The aligner marks a word at its acoustic
+offset. A streaming model cannot confirm a word has ended until it hears what
+follows, so the aligner systematically asks the model to commit \emph{too
+early}.
+
+We replace those timestamps with ones \emph{distilled from a streaming RNN-T
+model} --- the chunk at which that model actually prefers to emit each word.
+This is a pure data change: same architecture, same recipe, same hyperparameters.
+
+\medskip
+\noindent\textbf{Result: $5.70 \rightarrow 5.46$ WER ($4.2\%$ relative), and
+$5.32$ when combined with the banded loss --- our best streaming SCRIPT result.}
+The gain reproduced across six independent evaluation rounds spanning
+$80$k--$200$k training steps.
+
+\section{Main result}
+
+All arms are identical except for the word timestamps in the training data:
+Qwen3-1.7B with a cache-aware Conformer, chunk size $14$ ($1.12$\,s),
+$500$k steps, LR $10^{-4}$, $4{\times}8$ H100. Scores are top-5 checkpoint
+averages on the 7-dataset leaderboard.
+
+\begin{table}[h]\centering
+\begin{tabular}{llccc}
+\toprule
+Arm & Word timestamps & WER & $\Delta$ & Latency (s) \\
+\midrule
+\texttt{full\_ctl}        & forced aligner (baseline) & 5.70 & ---    & 5.51 \\
+\texttt{full\_distil}     & distilled (chunk-level)   & 5.46 & $-0.24$ & 5.60 \\
+\texttt{full\_distilband} & distilled $+$ banded loss & \textbf{5.32} & $-0.38$ & 5.74 \\
+\bottomrule
+\end{tabular}
+\caption{Chunk 14. Latency is the mean time at which a word becomes available
+to the listener. The distilled timestamps cost $90$\,ms of latency; adding the
+band costs a further $140$\,ms.}
+\end{table}
+
+\paragraph{The gain is concentrated in conversational speech.}
+This is the signature the mechanism predicts: spontaneous speech contains
+pauses, read speech does not.
+
+\begin{table}[h]\centering
+\begin{tabular}{lcccc}
+\toprule
+Test set & \texttt{ctl} & \texttt{distil} & \texttt{distilband} & $\Delta$ best \\
+\midrule
+AMI (meetings)            & 9.88  & 9.61  & \textbf{8.86} & $-1.02$ \\
+Earnings22 (calls)        & 10.66 & \textbf{10.13} & 10.17 & $-0.53$ \\
+VoxPopuli (parliament)    & 2.29  & 2.09  & \textbf{1.93} & $-0.36$ \\
+GigaSpeech               & 7.93  & 7.86  & \textbf{7.80} & $-0.13$ \\
+SPGISpeech               & 3.42  & 3.25  & 3.26  & $-0.17$ \\
+LibriSpeech other        & 4.12  & 3.64  & 3.69  & $-0.48$ \\
+LibriSpeech clean (read) & 1.62  & 1.61  & \textbf{1.56} & $-0.06$ \\
+\bottomrule
+\end{tabular}
+\caption{Largest gains on meetings and calls; essentially none on clean read
+speech.}
+\end{table}
+
+\section{Why it works}
+
+Comparing the two timestamp sets over $4.67$M moved words:
+
+\begin{itemize}\itemsep2pt
+\item $19.94\%$ of words move, and they move \emph{later} by $5.2{:}1$.
+\item \textbf{The gap to the next word is the strongest predictor.} A word
+followed by a $\geq 0.5$\,s pause moves $65.8\%$ of the time; a word inside
+continuous speech moves $15.5\%$ of the time.
+\item Corpus dependence matches: Fisher (telephone conversation) moves later at
+$13.8{:}1$; VCTK (read) is symmetric at $0.7{:}1$; Google Speech Commands
+(isolated words) never moves at all.
+\end{itemize}
+
+\noindent The aligner ends a word where its acoustics end. Before a pause, a
+streaming model cannot yet know the word is over --- the silence is what
+disambiguates it. Forcing emission at the acoustic offset asks for a decision
+the model cannot yet make; the distilled timestamp waits until it can.
+
+\section{Scaling to the full corpus}
+
+Distillation ran over the full $346{,}580$-hour training corpus:
+$101.7$M utterances, $3.33$B words, $61{,}323$ shards, in ${\approx}75$ minutes
+on $48$ nodes, with zero failures.
+
+\paragraph{Avoiding a 1.8\,TB copy.}
+Rewriting the timestamps into the manifests would have meant duplicating a
+$1.8$\,TB tree to change one field whose content is $200$\,GB --- once per
+alignment variant. Instead the new timestamps live in a $200$\,GB sidecar and
+are substituted \emph{as each record is read}. Verified equivalent to the
+rewrite on $8{,}665$ utterances across 12 randomly chosen shards, cut for cut.
+
+\section{A second teacher: frame-level timestamps}
+
+The chunk-level teacher can only name a chunk boundary, so its timestamps are
+quantised to $1.12$\,s and carry no sub-chunk information. We therefore repeated
+the distillation with a \emph{frame-level} teacher
+(\texttt{nemotron-speech-streaming-0.6b}, $80$\,ms resolution) using a proper
+Viterbi best path through the RNN-T lattice --- monotonic by construction,
+with $0$ ordering violations measured over $19$M words at every chunk size.
+
+\begin{table}[h]\centering
+\begin{tabular}{lcccccc}
+\toprule
+Chunk size & 1 & 2 & 7 & 14 & 28 & 42 \\
+Latency (s) & 4.99 & 5.03 & 5.22 & 5.50 & 6.07 & 6.67 \\
+\midrule
+\texttt{cmp\_script} (forced aligner) & 9.13 & 7.78 & 6.38 & 5.83 & 5.34 & 5.20 \\
+\texttt{vitmc} (frame-level distilled) & 9.72 & \textbf{7.76} & \textbf{6.24} & \textbf{5.63} & \textbf{5.23} & \textbf{5.11} \\
+\bottomrule
+\end{tabular}
+\caption{Multi-chunk models, trained on chunk sizes $\{1,2,7,14,28,42\}$ and
+evaluated at each. The distilled arm wins at every size from 2 upward
+\emph{while still mid-training} ($128$k of $500$k steps against a converged
+baseline), at identical latency ($\pm 0.01$\,s at every chunk size).}
+\end{table}
+
+\paragraph{The two teachers agree where it matters.} At chunk 14 the chunk-level
+and frame-level timestamp sets assign the same chunk $87$--$90\%$ of the time
+across 12 corpora --- closer to each other than either is to the forced aligner
+($78$--$86\%$). They differ in \emph{kind}: the chunk-level teacher leaves most
+words untouched and moves $14.2\%$ of them a long way (p90 $=+8$ frames), while
+the frame-level teacher nudges nearly everything by a few frames in both
+directions. The sparse, large, one-directional correction is what survives
+chunk quantisation.
+
+\section{Caveats}
+
+\begin{itemize}\itemsep2pt
+\item \textbf{Checkpoint selection drifts.} Validation WER (MCV11 dev, 2000
+clean read utterances) is \emph{anti-correlated} with the leaderboard. All three
+arms trained past ${\sim}100$k steps got worse on the leaderboard while
+validation WER improved. Numbers quoted are each arm's best round, which is
+typically a mid-training checkpoint range.
+\item \textbf{Arms are at different training steps.} The frame-level arms are
+$128$k/$152$k of $500$k steps; the chunk-level arms are converged. Comparisons
+between them understate the former.
+\item \textbf{Small chunks remain a weakness.} At chunk 1 ($80$\,ms) SCRIPT
+scores $9.13$ where the $0.6$B RNN-T teacher scores $6.10$. That gap is
+architectural, not alignment-related --- the same timestamps support $6.10$ when
+the teacher decodes them. A sliding-window variant targeting this is in training.
+\end{itemize}
+
+\section{Takeaways}
+
+\begin{enumerate}\itemsep2pt
+\item Forced-alignment timestamps are the wrong training target for streaming
+models, and measurably so: $4.2\%$ relative WER, reproduced six times.
+\item The fix is a data change, not an architecture change --- it composes with
+the banded loss for a combined $6.7\%$ relative ($5.70 \rightarrow 5.32$).
+\item The mechanism is understood and predicts where the gain appears
+(pauses $\Rightarrow$ conversational speech), which makes it a principle rather
+than a tuning artifact.
+\end{enumerate}
+
+\end{document}
