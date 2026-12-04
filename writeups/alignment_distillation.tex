@@ -4,7 +4,13 @@
 \usepackage{amsmath}
 \usepackage{graphicx}
 \usepackage[hidelinks]{hyperref}
-\usepackage{xcolor}
+\usepackage[table]{xcolor}
+\usepackage{colortbl}
+% Best-per-row highlight: a WHITE cell with black text, standing out against
+% lightly shaded table body cells. Change \bodyshade to taste; set it to white
+% and the highlight disappears, which is the point of shading the body.
+\definecolor{bodyshade}{gray}{0.90}
+\newcommand{\best}[1]{\cellcolor{white}\textcolor{black}{#1}}
 
 \title{\vspace{-2em}Learned Word Alignments for Streaming Speech Recognition\\
 \large Distilling emission times from a streaming RNN-T teacher}
@@ -58,24 +64,31 @@ band costs a further $140$\,ms.}
 
 \paragraph{The gain is concentrated in conversational speech.}
 This is the signature the mechanism predicts: spontaneous speech contains
-pauses, read speech does not.
+pauses, read speech does not. Best per row shown as a white cell.
 
 \begin{table}[h]\centering
-\begin{tabular}{lcccc}
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{l>{\columncolor{bodyshade}}c>{\columncolor{bodyshade}}c>{\columncolor{bodyshade}}c>{\columncolor{bodyshade}}c}
 \toprule
-Test set & \texttt{ctl} & \texttt{distil} & \texttt{distilband} & $\Delta$ best \\
+Test set & nemotron RNN-T & SCRIPT & $+$ distill & $+$ distill $+$ band \\
 \midrule
-AMI (meetings)            & 9.88  & 9.61  & \textbf{8.86} & $-1.02$ \\
-Earnings22 (calls)        & 10.66 & \textbf{10.13} & 10.17 & $-0.53$ \\
-VoxPopuli (parliament)    & 2.29  & 2.09  & \textbf{1.93} & $-0.36$ \\
-GigaSpeech               & 7.93  & 7.86  & \textbf{7.80} & $-0.13$ \\
-SPGISpeech               & 3.42  & 3.25  & 3.26  & $-0.17$ \\
-LibriSpeech other        & 4.12  & 3.64  & 3.69  & $-0.48$ \\
-LibriSpeech clean (read) & 1.62  & 1.61  & \textbf{1.56} & $-0.06$ \\
+AMI (meetings)            & 9.14  & 9.88  & 9.61  & \best{8.86}  \\
+Earnings22 (calls)        & 12.09 & 10.66 & \best{10.13} & 10.17 \\
+GigaSpeech                & 7.97  & 7.93  & 7.86  & \best{7.80}  \\
+SPGISpeech                & \best{2.68} & 3.42 & 3.25 & 3.26 \\
+VoxPopuli (parliament)    & 2.41  & 2.29  & 2.09  & \best{1.93}  \\
+LibriSpeech test-other    & 4.35  & 4.12  & \best{3.64} & 3.69 \\
+LibriSpeech test-clean    & 1.90  & 1.62  & 1.61  & \best{1.56}  \\
+\midrule
+\textbf{Leaderboard avg}  & 5.79  & 5.70  & 5.46  & \best{5.32}  \\
+Latency (s to word)       & 5.55  & 5.51  & 5.59  & 5.73 \\
 \bottomrule
 \end{tabular}
-\caption{Largest gains on meetings and calls; essentially none on clean read
-speech.}
+\caption{Chunk 14, top-5 averaged, same harness and normalizer throughout.
+Latency is the mean time at which a word becomes available to the listener.
+All four systems sit within $0.22$\,s of each other, so the WER differences are
+not bought with delay. nemotron is also the teacher the timestamps are
+distilled from.}
 \end{table}
 
 \section{Why it works}
