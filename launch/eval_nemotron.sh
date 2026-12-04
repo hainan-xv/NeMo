@@ -149,7 +149,12 @@ if [[ -e "$MODEL_PATH" ]]; then
 else
     CKPT_TS="unknown"
 fi
+# Per-word emission chunk ids, for latency. The driver only records them in
+# --mode streaming (offline batches the encode, so there are no per-step
+# emissions to attribute). Label it so it cannot overwrite a plain run.
+EMIT_CHUNK_IDS="${EMIT_CHUNK_IDS:-}"
 DECODE_LABEL="chunk${CHUNK_SIZE:-default}_${MODE}"
+[[ -n "${EMIT_CHUNK_IDS}" ]] && DECODE_LABEL="${DECODE_LABEL}_emit"
 [[ -n "${FRAME_TRIM}" ]] && DECODE_LABEL="${DECODE_LABEL}_trim${FRAME_TRIM}"
 [[ "${FULL_CONTEXT}" == "1" ]] && DECODE_LABEL="${DECODE_LABEL}_fullctx"
 [[ "${PAD_EXTRA_SECONDS}" != "0" && "${PAD_EXTRA_SECONDS}" != "0.0" ]] && DECODE_LABEL="${DECODE_LABEL}_pad${PAD_EXTRA_SECONDS}"
@@ -258,6 +263,7 @@ echo "*******STARTING NEMOTRON LEADERBOARD EVAL********" \
         --batch_size ${BATCH_SIZE} \
         --max_eval_samples ${MAX_EVAL_SAMPLES} \
         --mode ${MODE} \
+        ${EMIT_CHUNK_IDS:+--emit_chunk_ids} \
         --chunk_size ${CHUNK_SIZE} \
         --pad_extra_seconds ${PAD_EXTRA_SECONDS} \
         ${FRAME_TRIM_ARG} \
