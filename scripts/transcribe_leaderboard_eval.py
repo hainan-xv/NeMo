@@ -86,6 +86,8 @@ def main():
     ap.add_argument("--shard_index", type=int, default=0)
     ap.add_argument("--shard_seed", type=int, default=1234)
     ap.add_argument("--aggregate", action="store_true")
+    # aggregate_results() reads this; the other drivers declare it too.
+    ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--base_url", default="http://127.0.0.1:8000/v1")
     ap.add_argument("--model", default="nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B")
     ap.add_argument("--prompt", default="", help="override; default is the per-dataset benchmark prompt")
