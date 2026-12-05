@@ -1,0 +1,67 @@
+#!/bin/bash
+# Leaderboard eval for NVIDIA-Nemotron-3.5-Transcribe-30B-A4B (offline, 30B MoE).
+#
+# The model is HF safetensors served by vLLM with the nemo_speechlm plugin --
+# not a NeMo model class -- so it needs its own driver. Everything else is
+# shared with the other evaluators: same staged cache, same shard seed, same
+# aggregation and normalizer, so the number drops straight into our table.
+#
+# OFFLINE: one configuration, whole utterance per request. No chunk size and no
+# emission chunk ids, hence no latency metric for this model.
+#SBATCH -A nemotron_speechprod_asr
+#SBATCH -J nemotron_speechprod_asr:eval-transcribe-30b
+#SBATCH -p interactive
+#SBATCH -N 1
+#SBATCH --gpus-per-node=8
+#SBATCH -t 04:00:00
+#SBATCH --output=slurm_out/%x=%j --error=slurm_out/%x=%j
+set -euo pipefail
+mkdir -p slurm_out
+DFW=/lustre/fsw/portfolios/nemotron/projects/nemotron_speechprod_asr
+P="${DFW}/hainanx"; CODE="${P}/NeMo_SCRIPT_cc"
+CONTAINER="${CONTAINER:-${DFW}/users/heh/containers/nemo-26.02-streaming-speechlm.sqsh}"
+VENV="${P}/envs/transcribe"
+MODEL_DIR="${P}/pretrained_models/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B"
+CACHE_DIR="${P}/leaderboard_cache"
+STAMP=$(date -u +%Y%m%d_%H%M)
+OUT="${P}/results/Transcribe30B/eval_${STAMP}/offline"
+MOUNTS="--container-mounts=${CODE}:/code,${P}:${P}"
+
+read -r -d '' cmd <<CMDEOF || true
+set -e
+export VLLM_PLUGINS=nemo_speechlm
+export VLLM_MAX_AUDIO_DECODE_DURATION_S=3600
+export PYTHONPATH=/code:\${PYTHONPATH:-}
+mkdir -p ${OUT}
+
+echo '=== starting vLLM server ==='
+${VENV}/bin/vllm serve ${MODEL_DIR} \
+  --served-model-name transcribe30b \
+  --dtype bfloat16 --gpu-memory-utilization 0.94 --max-model-len 65536 \
+  > ${OUT}/vllm_server.log 2>&1 &
+SERVER_PID=\$!
+
+# Wait for readiness rather than sleeping a guess. Fail loudly if the server
+# dies during load -- otherwise the eval just sees connection refused forever.
+for i in \$(seq 1 120); do
+  if curl -sf http://127.0.0.1:8000/v1/models >/dev/null 2>&1; then echo "server ready after \${i}0s"; break; fi
+  if ! kill -0 \$SERVER_PID 2>/dev/null; then
+    echo '!! vLLM server died during startup; last 40 lines:'; tail -40 ${OUT}/vllm_server.log; exit 1
+  fi
+  sleep 10
+done
+curl -sf http://127.0.0.1:8000/v1/models >/dev/null || { echo '!! server never became ready'; tail -40 ${OUT}/vllm_server.log; exit 1; }
+
+echo '=== decoding ==='
+${VENV}/bin/python /code/scripts/transcribe_leaderboard_eval.py \
+  --cache_dir ${CACHE_DIR} --output_dir ${OUT} \
+  --model transcribe30b --base_url http://127.0.0.1:8000/v1
+
+echo '=== scoring ==='
+${VENV}/bin/python /code/scripts/transcribe_leaderboard_eval.py \
+  --cache_dir ${CACHE_DIR} --output_dir ${OUT} --aggregate 2>&1 | tee ${OUT}/aggregate.log
+
+kill \$SERVER_PID 2>/dev/null || true
+echo "results -> ${OUT}"
+CMDEOF
+srun --container-image="${CONTAINER}" ${MOUNTS} bash -c "${cmd}"
