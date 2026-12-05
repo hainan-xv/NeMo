@@ -20,7 +20,12 @@ mkdir -p slurm_out
 DFW=/lustre/fsw/portfolios/nemotron/projects/nemotron_speechprod_asr
 P="${DFW}/hainanx"; CODE="${P}/NeMo_SCRIPT_cc"
 CONTAINER="${CONTAINER:-${DFW}/users/heh/containers/nemo-26.02-streaming-speechlm.sqsh}"
-VENV="${P}/envs/transcribe"
+# The clean upstream venv: vllm 0.33.0 + NeMo Speech main, which is what
+# registers Nemotron3_5TranscribeForConditionalGeneration. The earlier
+# ${P}/envs/transcribe used our own checkout, whose plugin predates this
+# model and silently registered nothing.
+VENV="${P}/envs/transcribe_up"
+SRC="${P}/envs/nemo-speech-upstream"
 MODEL_DIR="${P}/pretrained_models/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B"
 CACHE_DIR="${P}/leaderboard_cache"
 STAMP=$(date -u +%Y%m%d_%H%M)
@@ -31,7 +36,9 @@ read -r -d '' cmd <<CMDEOF || true
 set -e
 export VLLM_PLUGINS=nemo_speechlm
 export VLLM_MAX_AUDIO_DECODE_DURATION_S=3600
-export PYTHONPATH=/code:\${PYTHONPATH:-}
+# Deliberately NOT /code: our checkout would shadow upstream NeMo and its
+# plugin, which is exactly what made the architecture look unsupported.
+export PYTHONPATH=${SRC}
 mkdir -p ${OUT}
 
 echo '=== starting vLLM server ==='
@@ -58,12 +65,12 @@ done
 curl -sf http://127.0.0.1:8000/v1/models >/dev/null || { echo '!! server never became ready'; tail -40 ${OUT}/vllm_server.log; exit 1; }
 
 echo '=== decoding ==='
-${VENV}/bin/python /code/scripts/transcribe_leaderboard_eval.py \
+${VENV}/bin/python ${CODE}/scripts/transcribe_leaderboard_eval.py \
   --cache_dir ${CACHE_DIR} --output_dir ${OUT} \
   --model transcribe30b --base_url http://127.0.0.1:8000/v1
 
 echo '=== scoring ==='
-${VENV}/bin/python /code/scripts/transcribe_leaderboard_eval.py \
+${VENV}/bin/python ${CODE}/scripts/transcribe_leaderboard_eval.py \
   --cache_dir ${CACHE_DIR} --output_dir ${OUT} --aggregate 2>&1 | tee ${OUT}/aggregate.log
 
 kill \$SERVER_PID 2>/dev/null || true
