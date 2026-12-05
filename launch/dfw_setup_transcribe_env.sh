@@ -42,8 +42,16 @@ echo '=== venv ==='
 [ -x ${VENV}/bin/python ] || python -m venv --system-site-packages ${VENV}
 ${VENV}/bin/pip install -q --upgrade pip
 ${VENV}/bin/pip install -q 'vllm==0.32.0' openai
-# --no-deps as the README specifies: upstream's pins would fight the container.
-${VENV}/bin/pip install -q --no-deps -e ${SRC}
+# The README's --no-deps assumes a CLEAN uv env. Ours is --system-site-packages,
+# where the container's older packages satisfy nothing: upstream needs
+# lhotse==2.0.1 for lhotse.shar.lazy_pointer, which the container lacks entirely.
+# So resolve upstream's real dependencies, but PIN torch and vllm via a
+# constraints file so the resolver cannot swap out the working CUDA stack.
+cat > ${P}/envs/constraints.txt <<'CONS'
+torch==2.13.0
+vllm==0.32.0
+CONS
+${VENV}/bin/pip install -q -e ${SRC} -c ${P}/envs/constraints.txt
 ${VENV}/bin/pip install -q --no-deps 'av==19.0.2' 'opencv-python-headless==5.0.0.93'
 
 echo '--- registered vLLM plugins ---'
@@ -54,7 +62,11 @@ print('plugins:', [e.name for e in entry_points(group='vllm.general_plugins')])
 "
 echo '--- can vLLM see the model architecture now? ---'
 cd ${MODEL_DIR}
+# PYTHONPATH precedes site-packages, so this beats the container's NeMo,
+# which shadowed the editable install and has no .vllm submodule at all.
+export PYTHONPATH=${SRC}
 VLLM_PLUGINS=nemo_speechlm ${VENV}/bin/python -c "
+import nemo; print('nemo from:', nemo.__file__)
 from vllm.plugins import load_general_plugins; load_general_plugins()
 from vllm.model_executor.models.registry import ModelRegistry
 archs = ModelRegistry.get_supported_archs()
