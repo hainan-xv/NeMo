@@ -1,8 +1,12 @@
 #!/bin/bash
-# One-time setup for NVIDIA-Nemotron-3.5-Transcribe: a venv with vLLM + the
-# nemo_speechlm plugin, and the BF16 weights. No container we have ships vLLM
-# (nemo-26.02 has transformers 4.57.6 and no vllm at all), so the venv is built
-# on Lustre against the container's python and mounted at run time.
+# Environment for NVIDIA-Nemotron-3.5-Transcribe, per the model README:
+# "vLLM 0.32.0 and the latest NeMo Speech main branch".
+#
+# OUR checkout cannot serve this model: its vLLM plugin registers
+# NeMoSpeechLMForConditionalGeneration, while the model declares
+# Nemotron3_5TranscribeForConditionalGeneration -- our branch predates the
+# 2026-10-28 release. Upstream github.com/NVIDIA-NeMo/Speech provides the newer
+# plugin. It goes in its OWN venv so nothing touches the training stack.
 #SBATCH -A nemotron_speechprod_asr
 #SBATCH -J nemotron_speechprod_asr:setup-transcribe
 #SBATCH -p cpu
@@ -17,48 +21,46 @@ mkdir -p slurm_out
 DFW=/lustre/fsw/portfolios/nemotron/projects/nemotron_speechprod_asr
 P="${DFW}/hainanx"; CODE="${P}/NeMo_SCRIPT_cc"
 CONTAINER="${CONTAINER:-${DFW}/users/heh/containers/nemo-26.02-streaming-speechlm.sqsh}"
-VENV="${P}/envs/transcribe"
+VENV="${P}/envs/transcribe_up"
+SRC="${P}/envs/nemo-speech-upstream"
 MODEL_DIR="${P}/pretrained_models/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B"
 MOUNTS="--container-mounts=${CODE}:/code,${P}:${P}"
 
 read -r -d '' cmd <<CMDEOF || true
 set -e
-mkdir -p ${P}/envs ${MODEL_DIR}
+mkdir -p ${P}/envs
+
+echo '=== upstream NeMo Speech ==='
+if [ ! -d ${SRC}/.git ]; then
+  git clone --depth 1 https://github.com/NVIDIA-NeMo/Speech.git ${SRC}
+else
+  cd ${SRC} && git fetch --depth 1 origin main && git reset --hard origin/main
+fi
+cd ${SRC} && git log -1 --format='upstream HEAD: %h %ad %s' --date=short
 
 echo '=== venv ==='
-if [ ! -x ${VENV}/bin/python ]; then
-  python -m venv --system-site-packages ${VENV}
-fi
+[ -x ${VENV}/bin/python ] || python -m venv --system-site-packages ${VENV}
 ${VENV}/bin/pip install -q --upgrade pip
-# vLLM 0.32.0 is the version the model card pins; the plugin is what teaches it
-# the speech-LM input path. openai is the client the eval driver uses.
-${VENV}/bin/pip install -q 'vllm==0.32.0' openai huggingface_hub
-# The nemo_speechlm vLLM plugin is NOT on PyPI -- it ships with NeMo Speech, and
-# THIS repo is NeMo Speech: pyproject.toml declares
-#   [project.entry-points."vllm.general_plugins"]
-#   nemo_speechlm = "nemo.collections.speechlm2.vllm.salm:register"
-# Installing the checkout (no deps, so the container's torch/NeMo stack is left
-# alone) is what registers that entry point for vLLM to discover.
-${VENV}/bin/pip install -q -e /code --no-deps
-echo '--- versions ---'
-${VENV}/bin/python -c "
-import vllm, openai, torch; print('vllm', vllm.__version__, '| openai', openai.__version__, '| torch', torch.__version__)
-from importlib.metadata import entry_points
-eps=[e.name for e in entry_points(group='vllm.general_plugins')]
-print('vllm plugins visible:', eps)
-assert 'nemo_speechlm' in eps, 'PLUGIN NOT REGISTERED'
-print('plugin registered OK')
-"
+${VENV}/bin/pip install -q 'vllm==0.32.0' openai
+# --no-deps as the README specifies: upstream's pins would fight the container.
+${VENV}/bin/pip install -q --no-deps -e ${SRC}
+${VENV}/bin/pip install -q --no-deps 'av==19.0.2' 'opencv-python-headless==5.0.0.93'
 
-echo '=== weights ==='
+echo '--- registered vLLM plugins ---'
 ${VENV}/bin/python -c "
-from huggingface_hub import snapshot_download
-p = snapshot_download('nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B',
-                      local_dir='${MODEL_DIR}', max_workers=8)
-print('downloaded to', p)
+import vllm, openai; print('vllm', vllm.__version__, '| openai', openai.__version__)
+from importlib.metadata import entry_points
+print('plugins:', [e.name for e in entry_points(group='vllm.general_plugins')])
 "
-echo '--- downloaded ---'
-du -sh ${MODEL_DIR} 2>/dev/null || true
-ls -1 ${MODEL_DIR} | head -20
+echo '--- can vLLM see the model architecture now? ---'
+cd ${MODEL_DIR}
+VLLM_PLUGINS=nemo_speechlm ${VENV}/bin/python -c "
+from vllm.plugins import load_general_plugins; load_general_plugins()
+from vllm.model_executor.models.registry import ModelRegistry
+archs = ModelRegistry.get_supported_archs()
+want = 'Nemotron3_5TranscribeForConditionalGeneration'
+print(want, 'SUPPORTED' if want in archs else 'STILL MISSING')
+print('nemo-ish archs:', [a for a in archs if 'emotron3' in a or 'NeMoSpeech' in a])
+"
 CMDEOF
 srun --container-image="${CONTAINER}" ${MOUNTS} bash -c "${cmd}"

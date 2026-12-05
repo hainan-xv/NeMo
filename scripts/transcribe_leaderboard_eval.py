@@ -22,7 +22,25 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from leaderboard_common import aggregate_results, build_global_items, select_shard
 
-DEFAULT_PROMPT = "Transcribe the following audio."
+# The exact user-message instructions NVIDIA used for the published ASR numbers
+# (model README, "Exact ASR Benchmark Prompts"). The system message is omitted
+# for these. SPGISpeech has its own override -- its references omit fillers, so
+# the verbatim prompt would score every filler as an insertion.
+VERBATIM_PROMPT = (
+    "Audio transcription. Language: as spoken. Wording: verbatim, including fillers "
+    "and repetitions. Formatting: punctuation and capitalization. Output: transcript only."
+)
+SPGI_PROMPT = (
+    "Audio transcription. Language: as spoken. Wording: omit fillers and accidental "
+    "repetitions; keep the remaining spoken wording unchanged. Formatting: punctuation "
+    "and capitalization. Output: transcript only."
+)
+PROMPT_BY_DATASET = {"spgispeech": SPGI_PROMPT}
+
+
+def prompt_for(key: str) -> str:
+    """``key`` is "<dataset>/<split>"."""
+    return PROMPT_BY_DATASET.get(key.split("/", 1)[0], VERBATIM_PROMPT)
 
 
 def transcribe_one(client, model, path, prompt, max_new_tokens, retries=3):
@@ -43,7 +61,12 @@ def transcribe_one(client, model, path, prompt, max_new_tokens, retries=3):
                     }
                 ],
                 temperature=0,
+                top_p=1.0,
+                seed=0,
                 max_tokens=max_new_tokens,
+                # Transcription is a direct speech-to-text task: the published
+                # numbers use greedy decoding with reasoning OFF.
+                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
             )
             return (r.choices[0].message.content or "").strip()
         except Exception as e:  # transient server/OOM hiccups
@@ -65,8 +88,8 @@ def main():
     ap.add_argument("--aggregate", action="store_true")
     ap.add_argument("--base_url", default="http://127.0.0.1:8000/v1")
     ap.add_argument("--model", default="nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B")
-    ap.add_argument("--prompt", default=DEFAULT_PROMPT)
-    ap.add_argument("--max_new_tokens", type=int, default=4096)
+    ap.add_argument("--prompt", default="", help="override; default is the per-dataset benchmark prompt")
+    ap.add_argument("--max_new_tokens", type=int, default=16384)
     a = ap.parse_args()
 
     if not a.datasets:
@@ -90,7 +113,7 @@ def main():
     t0 = time.time()
     with open(out, "w") as f:
         for i, it in enumerate(shard):
-            hyp = transcribe_one(client, a.model, it["path"], a.prompt, a.max_new_tokens)
+            hyp = transcribe_one(client, a.model, it["path"], a.prompt or prompt_for(it["key"]), a.max_new_tokens)
             f.write(json.dumps({"key": it["key"], "reference": it["ref"], "hypothesis": hyp}) + "\n")
             if (i + 1) % 50 == 0:
                 el = time.time() - t0
