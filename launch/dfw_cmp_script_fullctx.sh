@@ -467,16 +467,23 @@ BUCKET_BATCH_SIZE="${BUCKET_BATCH_SIZE:-[38,29,25,22,20,18,17,15,14,13,12,11,10,
 # encoder frame at once and emits the whole transcript, instead of alternating
 # chunk by chunk.
 #
-# WHAT THIS IS AND IS NOT. The ENCODER is unchanged: att_context_size still
-# follows the chunk size below, so acoustic frames stay chunk-limited and
-# streaming-equivalent. This therefore ablates the chunked TEXT structure ALONE.
-# The gap to cmp_script_full_ctl (5.70) measures the cost of emitting
-# INCREMENTALLY, not the cost of restricted acoustic context. It is NOT a true
-# offline model -- for that reference see Nemotron-3.5-Transcribe (4.61).
+# FULLY OFFLINE SCRIPT. Both constraints are lifted at once:
+#   * the ENCODER is non-causal (parakeet donor, [-1,-1]) -- every frame sees
+#     the whole utterance;
+#   * the TEXT is one branch -- the LLM emits the entire transcript in one turn
+#     rather than chunk by chunk.
+# So this is the upper bound for the SCRIPT architecture, not an ablation of a
+# single factor. It CANNOT stream and has no latency number.
 #
-# Chunk 14 keeps the encoder identical to cmp_script_full_ctl, so the two differ
-# in exactly one thing.
+# It is also ALIGNMENT-FREE: with one text branch there are no per-chunk word
+# assignments, so word timestamps are unused and the distillation work cannot
+# affect it. That makes it a clean reference for everything else.
 FULL_CONTEXT="${FULL_CONTEXT:-1}"
+# Unsetting att_context_size makes _set_encoder_att_context a NO-OP ("No-op for
+# dynamic (0) / offline (<0) chunking or when att_context_size is unset"), so
+# the donor keeps its native [-1,-1]. Leaving it at [84,1] would clamp a
+# non-causal encoder to a chunk-14 look-ahead -- exactly what we are ablating.
+ATT_CONTEXT_SIZE="${ATT_CONTEXT_SIZE:-null}"
 CHUNK_SIZES="${CHUNK_SIZES:-[14]}"
 # val_chunk_size must stay a single int and match the train chunk here.
 VAL_CHUNK_SIZE="${VAL_CHUNK_SIZE:-14}"
@@ -593,7 +600,10 @@ INIT_CKPT="${INIT_CKPT:-none}"
 # -- a second config would drift, and the model/dataset mirror asserts in
 # script_train.py exist precisely because that drift is hard to see.
 PRETRAINED_LLM=${HEH}/pretrained_models/huggingface/Qwen/Qwen3-1.7B
-PRETRAINED_ASR=${HEH}/pretrained_models/huggingface/nvidia/nemotron-speech-streaming-en-0.6b/nemotron-speech-streaming-en-0.6b.nemo
+# FULL-CONTEXT DONOR ENCODER. parakeet-tdt-0.6b-v2 is non-causal
+# (att_context_size_all == [[-1,-1]]), so every frame attends to the whole
+# utterance. This is the same donor the full-context CHAT arm used (5.08).
+PRETRAINED_ASR=${MYDIR}/pretrained_models/nvidia/parakeet-tdt-0.6b-v2/parakeet-tdt-0.6b-v2.nemo
 # DISTILLED: timestamps from cmp_chat_rnnt1k's RNN-T emission posteriors.
 # Same manifests as the control except the ~19% of words the model moved.
 TRAIN_INPUT_CFG=/lustre/fsw/portfolios/nemotron/users/heh/data_configs/granary_v2_en_full_d0.5_b0.5_dfw_qwen_aligned.yaml
@@ -712,6 +722,7 @@ echo "*******STARTING********" \
     ++model.attn_backend=${ATTN_BACKEND} \
     data.dataset.num_delay_frames=${DELAY} \
     ++model.full_context=${FULL_CONTEXT} \
+    ++model.att_context_size=${ATT_CONTEXT_SIZE} \
     ++data.dataset.full_context=${FULL_CONTEXT} \
     ${INIT_ARG} \
     data.train_ds.input_cfg=${TRAIN_INPUT_CFG} \
