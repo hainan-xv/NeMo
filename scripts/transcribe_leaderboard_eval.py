@@ -115,6 +115,10 @@ def main():
         for i, it in enumerate(shard):
             hyp = transcribe_one(client, a.model, it["path"], a.prompt or prompt_for(it["key"]), a.max_new_tokens)
             f.write(json.dumps({"key": it["key"], "reference": it["ref"], "hypothesis": hyp}) + "\n")
+            # Flush as we go. Buffered, a crash or timeout loses every utterance
+            # decoded so far, and nothing can be inspected mid-run -- a 2-hour
+            # decode showed a 0-byte file after 12k utterances.
+            f.flush()
             if (i + 1) % 50 == 0:
                 el = time.time() - t0
                 rate = (i + 1) / max(el, 1e-9)
