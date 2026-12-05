@@ -33,13 +33,30 @@ ${VENV}/bin/pip install -q --upgrade pip
 # vLLM 0.32.0 is the version the model card pins; the plugin is what teaches it
 # the speech-LM input path. openai is the client the eval driver uses.
 ${VENV}/bin/pip install -q 'vllm==0.32.0' openai huggingface_hub
-${VENV}/bin/pip install -q 'nemo_speechlm' || echo '!! nemo_speechlm not on PyPI - will need the NeMo Speech main branch'
+# The nemo_speechlm vLLM plugin is NOT on PyPI -- it ships with NeMo Speech, and
+# THIS repo is NeMo Speech: pyproject.toml declares
+#   [project.entry-points."vllm.general_plugins"]
+#   nemo_speechlm = "nemo.collections.speechlm2.vllm.salm:register"
+# Installing the checkout (no deps, so the container's torch/NeMo stack is left
+# alone) is what registers that entry point for vLLM to discover.
+${VENV}/bin/pip install -q -e /code --no-deps
 echo '--- versions ---'
-${VENV}/bin/python -c "import vllm, openai; print('vllm', vllm.__version__); print('openai', openai.__version__)" || true
+${VENV}/bin/python -c "
+import vllm, openai, torch; print('vllm', vllm.__version__, '| openai', openai.__version__, '| torch', torch.__version__)
+from importlib.metadata import entry_points
+eps=[e.name for e in entry_points(group='vllm.general_plugins')]
+print('vllm plugins visible:', eps)
+assert 'nemo_speechlm' in eps, 'PLUGIN NOT REGISTERED'
+print('plugin registered OK')
+"
 
 echo '=== weights ==='
-${VENV}/bin/huggingface-cli download nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B \
-  --local-dir ${MODEL_DIR} --max-workers 8
+${VENV}/bin/python -c "
+from huggingface_hub import snapshot_download
+p = snapshot_download('nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B',
+                      local_dir='${MODEL_DIR}', max_workers=8)
+print('downloaded to', p)
+"
 echo '--- downloaded ---'
 du -sh ${MODEL_DIR} 2>/dev/null || true
 ls -1 ${MODEL_DIR} | head -20
