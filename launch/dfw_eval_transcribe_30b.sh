@@ -35,6 +35,11 @@ export PYTHONPATH=/code:\${PYTHONPATH:-}
 mkdir -p ${OUT}
 
 echo '=== starting vLLM server ==='
+# config.json points at the LLM with a RELATIVE path ("pretrained_llm":
+# "llm_backbone"), and the plugin resolves it via AutoConfig.from_pretrained
+# on that bare string -- which only works from inside the model directory.
+# Serving from elsewhere fails with 'llm_backbone is not a local folder'.
+cd ${MODEL_DIR}
 ${VENV}/bin/vllm serve ${MODEL_DIR} \
   --served-model-name transcribe30b \
   --dtype bfloat16 --gpu-memory-utilization 0.94 --max-model-len 65536 \
