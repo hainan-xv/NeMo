@@ -42,6 +42,10 @@ export PYTHONPATH=${SRC}
 mkdir -p ${OUT}
 
 echo '=== starting vLLM server ==='
+# --max-num-seqs 512: this is a hybrid Mamba-Transformer MoE, and every decode
+# sequence needs one Mamba cache block. vLLM's default 1024 exceeds the 784
+# blocks that fit at this gpu-memory-utilization, which aborts CUDA graph
+# capture during startup rather than degrading gracefully.
 # config.json points at the LLM with a RELATIVE path ("pretrained_llm":
 # "llm_backbone"), and the plugin resolves it via AutoConfig.from_pretrained
 # on that bare string -- which only works from inside the model directory.
@@ -50,6 +54,7 @@ cd ${MODEL_DIR}
 ${VENV}/bin/vllm serve ${MODEL_DIR} \
   --served-model-name transcribe30b \
   --dtype bfloat16 --gpu-memory-utilization 0.94 --max-model-len 65536 \
+  --max-num-seqs 512 \
   > ${OUT}/vllm_server.log 2>&1 &
 SERVER_PID=\$!
 
