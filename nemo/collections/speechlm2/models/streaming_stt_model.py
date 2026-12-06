@@ -1539,7 +1539,11 @@ class StreamingSTTModel(LightningModule, HFHubMixin):
         )
 
     def _set_encoder_att_context(
-        self, chunk_size: Optional[int], recompute_streaming: bool = False, first_chunk_size: Optional[int] = None
+        self,
+        chunk_size: Optional[int],
+        recompute_streaming: bool = False,
+        first_chunk_size: Optional[int] = None,
+        full_context: bool = False,
     ) -> None:
         """Match the encoder's attention look-ahead to ``chunk_size``.
 
@@ -1569,6 +1573,20 @@ class StreamingSTTModel(LightningModule, HFHubMixin):
                 training the offline (non-cached) forward only consults
                 ``att_context_size``, so leave it False to avoid the overhead.
         """
+        if full_context:
+            # JOINT streaming + offline training: this batch is one turn, so the
+            # encoder gets an UNLIMITED window. [-1, -1] is NeMo's "whole
+            # utterance" sentinel. Set directly, like the chunked path below, so
+            # att_context_size_all stays length 1 and the encoder's own forward
+            # cannot re-randomise the look-ahead. The next streaming batch calls
+            # this again and restores a chunk-limited window, so the switch is
+            # per-step and stateless.
+            encoder = self.perception.encoder
+            encoder.att_chunk_offset = 0
+            encoder.att_context_size = [-1, -1]
+            if recompute_streaming:
+                encoder.setup_streaming_params()
+            return
         if chunk_size is None or chunk_size <= 0 or self.core_cfg.att_context_size is None:
             return
         # encoder_chunk_size pins the ENCODER's look-ahead independently of the

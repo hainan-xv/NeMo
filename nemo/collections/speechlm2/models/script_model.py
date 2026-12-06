@@ -1965,7 +1965,15 @@ class ScriptSTTModel(StreamingSTTModel):
         # chunk size and must move together: the targets in the batch were
         # tokenized by whichever vocabulary the dataset used for this chunk.
         self._select_vocab_for_chunk(batch.chunk_size)
-        self._set_encoder_att_context(batch.chunk_size, first_chunk_size=getattr(batch, "first_chunk_size", None))
+        # JOINT streaming + offline: the dataset draws the mode per batch and
+        # reports it here. A full-context batch gets an unlimited encoder window
+        # for this step only; the next streaming batch restores the chunk-limited
+        # one. getattr keeps older batches (no field) on the streaming path.
+        self._set_encoder_att_context(
+            batch.chunk_size,
+            first_chunk_size=getattr(batch, "first_chunk_size", None),
+            full_context=bool(getattr(batch, "full_context", False)),
+        )
         self._last_chunk_size = batch.chunk_size
 
         if self._loss_type == "banded":

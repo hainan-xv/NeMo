@@ -84,6 +84,14 @@ class ScriptSTTDataConfig(StreamingSTTDataConfig):
             token per chunk, which bites hardest at small chunk sizes (a 30s clip
             at chunk_size=2 has ~188 chunks against ~110 word tokens). Requires
             ``read_write``. Must match ``model.gate_in_history``.
+        full_context_prob: JOINT streaming + offline training. With this
+            probability a BATCH is built full-context (one turn) instead of
+            chunked; the rest are ordinary streaming batches. Drawn per BATCH,
+            not per example, because the encoder's attention window is shared
+            across the batch -- the model switches the encoder to an
+            unlimited look-ahead for full-context batches and back afterwards.
+            ``full_context=True`` forces every batch, and takes precedence.
+            0.0 (default) reproduces the old behaviour exactly.
         full_context: OFFLINE upper bound. The utterance becomes ONE chunk: the
             LLM sees every encoder frame at once and predicts the whole
             transcript, instead of alternating chunk-by-chunk. The ENCODER is
@@ -160,6 +168,7 @@ class ScriptSTTDataConfig(StreamingSTTDataConfig):
     gate_in_history: bool = False
     position_scheme: str = "branch"
     full_context: bool = False
+    full_context_prob: float = 0.0
     continuous_prob: float = 0.5
     position_seed: int = 91011
     prompt_control: bool = False
@@ -237,6 +246,9 @@ class ScriptBatch:
         text / cuts: passthrough for metrics and per-cut prompts.
         chunk_size: the fixed chunk size drawn for this batch.
         first_chunk_size: width of this batch's first chunk (<= chunk_size).
+        full_context: True when this batch was drawn as a full-context (one
+            turn) batch. The model reads it to widen the encoder's look-ahead
+            for this step only.
     """
 
     audios: Optional[torch.Tensor] = None
@@ -257,6 +269,9 @@ class ScriptBatch:
     # Equal to chunk_size unless random_first_chunk is on. The model must shift
     # the encoder's chunk grid by (chunk_size - first_chunk_size) to match.
     first_chunk_size: Optional[int] = None
+    # True when this batch was drawn full-context; the model widens the
+    # encoder look-ahead for this step only.
+    full_context: bool = False
     # 2-D layout only (twod_layout=True); the flat fields above are then unset.
     twod: Optional[object] = None
     # Banded loss only (loss_type='banded'); `twod` is then unset.
@@ -426,6 +441,8 @@ class ScriptSTTDataset(StreamingSTTDataset):
             raise ValueError(
                 f"position_scheme must be 'branch', 'continuous' or 'sampled', " f"got {self.cfg.position_scheme!r}"
             )
+        if not 0.0 <= float(getattr(self.cfg, "full_context_prob", 0.0)) <= 1.0:
+            raise ValueError(f"full_context_prob must be in [0, 1], got {self.cfg.full_context_prob}")
         if not 0.0 <= float(self.cfg.continuous_prob) <= 1.0:
             raise ValueError(f"continuous_prob must be in [0, 1], got {self.cfg.continuous_prob}")
         self._position_rngs: dict = {}
@@ -688,6 +705,13 @@ class ScriptSTTDataset(StreamingSTTDataset):
         else:
             chunk_size = int(self.cfg.chunk_size)
 
+        # JOINT MODE DRAW. Same rng and the same per-BATCH reason as chunk_size:
+        # the encoder's attention window is shared across the batch, so the two
+        # modes cannot be mixed within one forward.
+        full_ctx = bool(self.cfg.full_context)
+        if not full_ctx and float(getattr(self.cfg, "full_context_prob", 0.0)) > 0.0:
+            full_ctx = bool(self._get_chunk_rng().random() < float(self.cfg.full_context_prob))
+
         # RAGGED FIRST CHUNK. Drawn per BATCH, like chunk_size and for the same
         # reason: the encoder's chunk grid is shared across the batch. Sliding
         # the first chunk slides every later boundary with it, so across
@@ -768,7 +792,7 @@ class ScriptSTTDataset(StreamingSTTDataset):
             # Instruction/history separator: the trailing newline keeps the first
             # history word from BPE-merging into the instruction text.
             instruction_ids = self.tokenizer.text_to_ids(sysp + "\n")
-            if self.cfg.full_context:
+            if full_ctx:
                 # ONE chunk: every frame, the whole transcript. The batch's
                 # chunk_size is left untouched so the ENCODER keeps its
                 # chunk-limited look-ahead -- only the LLM-side layout changes.
@@ -822,6 +846,9 @@ class ScriptSTTDataset(StreamingSTTDataset):
             # carries only the lattice the loss needs on top.
             bnd = collate_packed_banded_examples(examples, pad_id=self.tokenizer.pad_id)
             return ScriptBatch(
+                # which mode this batch was drawn as; the model widens the encoder
+                # look-ahead for full-context batches and restores it afterwards.
+                full_context=full_ctx,
                 audios=audios,
                 audio_lens=audio_lens,
                 input_tokens=bnd.input_ids,
@@ -842,6 +869,9 @@ class ScriptSTTDataset(StreamingSTTDataset):
 
         if self._twod_layout:
             return ScriptBatch(
+                # which mode this batch was drawn as; the model widens the encoder
+                # look-ahead for full-context batches and restores it afterwards.
+                full_context=full_ctx,
                 audios=audios,
                 audio_lens=audio_lens,
                 twod=collate_twod_chunk_examples(examples, pad_id=self.tokenizer.pad_id),
@@ -854,6 +884,9 @@ class ScriptSTTDataset(StreamingSTTDataset):
         packed = collate_packed_chunk_examples(examples, pad_id=self.tokenizer.pad_id)
 
         return ScriptBatch(
+            # which mode this batch was drawn as; the model widens the encoder
+            # look-ahead for full-context batches and restores it afterwards.
+            full_context=full_ctx,
             audios=audios,
             audio_lens=audio_lens,
             input_tokens=packed.input_ids,
