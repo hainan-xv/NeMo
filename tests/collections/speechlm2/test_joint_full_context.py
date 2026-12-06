@@ -88,3 +88,44 @@ def test_prob_draws_both_modes():
     draws = [bool(rng.random() < 0.3) for _ in range(400)]
     frac = sum(draws) / len(draws)
     assert 0.2 < frac < 0.4, f"expected ~30% full-context batches, got {frac:.2f}"
+
+
+# --- full-context decode length cap -------------------------------------
+# A full-context model only ever trains on branches up to max_duration
+# (20 s = 250 frames). Decoding a 35 s utterance as ONE branch is out of
+# distribution and drops the START of the transcript.
+
+
+def _decode_chunk(frame_counts, cap, full_context=True, cs=14):
+    """Mirror of the decode_chunk computation in ScriptSTTModel.generate()."""
+    decode_chunk = cs
+    if full_context:
+        decode_chunk = max(1, max(frame_counts, default=1))
+        if cap > 0:
+            decode_chunk = min(decode_chunk, cap)
+    return decode_chunk
+
+
+def test_cap_limits_a_long_utterance():
+    # 35 s at 80 ms = 437 frames, well past the 250-frame training length
+    assert _decode_chunk([437], cap=250) == 250
+
+
+def test_cap_leaves_short_utterances_alone():
+    # 12 s = 150 frames: already inside the trained length, one branch
+    assert _decode_chunk([150], cap=250) == 150
+
+
+def test_cap_zero_preserves_old_behaviour():
+    assert _decode_chunk([437], cap=0) == 437
+
+
+def test_cap_does_not_affect_streaming():
+    # without full_context the chunk size is untouched whatever the cap
+    assert _decode_chunk([437], cap=250, full_context=False, cs=14) == 14
+
+
+def test_batch_max_still_drives_the_uncapped_case():
+    # decode_chunk is the batch max, so a short clip batched with a long one
+    # still gets one branch spanning its own audio
+    assert _decode_chunk([50, 180], cap=250) == 180

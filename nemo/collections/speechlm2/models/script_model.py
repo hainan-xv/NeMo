@@ -227,6 +227,10 @@ class ScriptSTTModelConfig(StreamingSTTModelConfig):
     gate_in_history: bool = False
     position_scheme: str = "branch"
     full_context: bool = False
+    # Longest single branch to decode under full_context, in encoder frames.
+    # 0 = uncapped (the whole utterance, however long). Set this to the
+    # training max_duration in frames to stay in distribution.
+    full_context_max_decode_frames: int = 0
     # Provenance only -- the target construction is a pure DATASET concern, but
     # save_hyperparameters() stamps cfg.model into every checkpoint and nothing
     # in cfg.data.dataset is recorded there. Without this, a .nemo cannot be told
@@ -2477,6 +2481,18 @@ class ScriptSTTModel(StreamingSTTModel):
         decode_chunk = cs
         if self.core_cfg.full_context:
             decode_chunk = max(1, max((int(f.shape[0]) for f in frames_list), default=1))
+            # CAP AT THE TRAINED BRANCH LENGTH. Training draws utterances up to
+            # data.train_ds.max_duration (20 s = 250 frames here), so a
+            # full-context model has never seen a single branch longer than
+            # that. Handing it a 35 s utterance as ONE branch is out of
+            # distribution and it silently drops the START: measured
+            # hyp/ref = 0.648 on references over 80 words, against 1.002 for the
+            # chunked-text arm on the same audio. Capping splits such an
+            # utterance into a few branches of a length it does train on.
+            # 0 keeps the old uncapped behaviour.
+            cap = int(getattr(self.core_cfg, "full_context_max_decode_frames", 0) or 0)
+            if cap > 0:
+                decode_chunk = min(decode_chunk, cap)
 
         emitted = decode_fn(
             llm=self.llm,
