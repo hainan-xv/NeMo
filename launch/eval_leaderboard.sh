@@ -271,6 +271,12 @@ case "${CFG_OVERRIDES:-}" in
     *full_context=true*|*full_context=True*|*full_context=1*)
         DECODE_LABEL="${DECODE_LABEL}_fullctx" ;;
 esac
+# The full-context decode CAP changes the number too (it splits over-long
+# utterances into branches the model actually trained on), so it must also get
+# its own directory -- otherwise a capped run silently overwrites the uncapped
+# baseline it is meant to be compared against.
+_CAP="$(printf '%s' "${CFG_OVERRIDES:-}" | sed -n 's/.*full_context_max_decode_frames=\([0-9][0-9]*\).*/\1/p')"
+[[ -n "${_CAP}" && "${_CAP}" != "0" ]] && DECODE_LABEL="${DECODE_LABEL}_cap${_CAP}"
 [[ "${STATE_MACHINE:-}"    == "1" ]] && DECODE_LABEL="${DECODE_LABEL}_sm"
 [[ "${STREAMING_ENCODE:-}" == "1" ]] && DECODE_LABEL="${DECODE_LABEL}_se"
 [[ "${USE_LAST}" == "1" ]] && DECODE_LABEL="${DECODE_LABEL}_last"
