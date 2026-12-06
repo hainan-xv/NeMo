@@ -261,6 +261,16 @@ fi
 [[ -n "${NUM_DELAY_FRAMES}" ]] && DECODE_LABEL="${DECODE_LABEL}_d${NUM_DELAY_FRAMES}"
 [[ -n "${CAPITALIZATION}"   ]] && DECODE_LABEL="${DECODE_LABEL}_c${CAPITALIZATION}"
 [[ -n "${PUNCTUATION}"      ]] && DECODE_LABEL="${DECODE_LABEL}_p${PUNCTUATION}"
+# A cfg override that changes the DECODE MODE must change the results dir too.
+# full_context makes generate() emit the whole transcript in one branch
+# instead of chunk by chunk -- a different number entirely. Without this the
+# streaming and offline runs of one checkpoint both write
+# chunk14_d3_c1_p1 and the second silently overwrites the first, with both
+# jobs reporting COMPLETED.
+case "${CFG_OVERRIDES:-}" in
+    *full_context=true*|*full_context=True*|*full_context=1*)
+        DECODE_LABEL="${DECODE_LABEL}_fullctx" ;;
+esac
 [[ "${STATE_MACHINE:-}"    == "1" ]] && DECODE_LABEL="${DECODE_LABEL}_sm"
 [[ "${STREAMING_ENCODE:-}" == "1" ]] && DECODE_LABEL="${DECODE_LABEL}_se"
 [[ "${USE_LAST}" == "1" ]] && DECODE_LABEL="${DECODE_LABEL}_last"
