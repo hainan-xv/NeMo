@@ -388,7 +388,10 @@ echo "==> results -> ${RESULTS_DIR}"
 # container's private namespace, so each leaf is bound directly with
 # source==target. The broad catch-all must come FIRST so ancestor binds do not
 # shadow the specific children that follow.
-MOUNTS="--container-mounts=/lustre/fsw:/lustre/fsw,${CODE_DIR}:/code,${OUTPUT_PREFIX}:${OUTPUT_PREFIX},${CACHE_DIR}:${CACHE_DIR},${H_DIR}:${H_DIR},${HFCACHE}:/hfcache/"
+# OCI: /lustre is a SYMLINK to /scratch, so binding /lustre/fsw:/lustre/fsw
+# gives the container an unresolvable destination. Override LUSTRE_BIND there.
+LUSTRE_BIND="${LUSTRE_BIND:-/lustre/fsw:/lustre/fsw}"
+MOUNTS="--container-mounts=${LUSTRE_BIND},${CODE_DIR}:/code,${OUTPUT_PREFIX}:${OUTPUT_PREFIX},${CACHE_DIR}:${CACHE_DIR},${H_DIR}:${H_DIR},${HFCACHE}:/hfcache/"
 
 WANDB_CLAUSE=""
 if [[ "$REPORT_WANDB" == "1" ]]; then
