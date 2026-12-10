@@ -195,3 +195,10 @@ eval_results/
 
 # agents
 .claude/settings.local.json
+
+# Proprietary / non-public code. This repo pushes to PUBLIC GitHub
+# (origin = github.com/NVIDIA-NeMo/Speech.git), so these must never be staged.
+fron_qian/
+indic-model-research/
+private/
+from_qian/
