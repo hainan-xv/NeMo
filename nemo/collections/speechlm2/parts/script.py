@@ -52,6 +52,7 @@ unit-tested in isolation.
 
 import bisect
 import math
+import random
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Sequence
 
@@ -669,6 +670,8 @@ def build_script_mask(
     valid: Tensor,
     dtype: torch.dtype,
     is_audio: Optional[Tensor] = None,
+    text_only: bool = False,
+    bidirectional_audio: Optional[bool] = None,
 ) -> Tensor:
     """Build the 4D additive attention mask for a packed SCRIPT batch.
 
@@ -715,11 +718,22 @@ def build_script_mask(
         is_audio: (B, T) True at audio-frame slots. Pass it to make the audio
             bidirectional within its branch; pass ``None`` (the default) for the
             strictly causal rule.
+        text_only: block every AUDIO key for every text query, so the LLM trains on the
+            transcript alone (a plain text LM over spine + words). Audio queries still read
+            their own branch's audio, which keeps every row non-empty -- a fully masked row
+            would softmax over nothing and poison the batch with NaN. Needs ``is_audio``.
+        bidirectional_audio: whether the audio block attends itself both ways. ``None``
+            (default) keeps the historical coupling: bidirectional exactly when
+            ``is_audio`` is given. ``text_only`` needs ``is_audio`` without implying
+            bidirectional audio, hence the explicit switch.
 
     Returns:
         (B, 1, T, T) additive mask: ``0`` where allowed, ``finfo(dtype).min``
         where blocked.
     """
+    bidirectional = (is_audio is not None) if bidirectional_audio is None else bool(bidirectional_audio)
+    if (bidirectional or text_only) and is_audio is None:
+        raise ValueError("bidirectional_audio / text_only need is_audio, and it is None")
     q_seg = seg_ids[:, :, None]  # (B, T, 1)
     k_seg = seg_ids[:, None, :]  # (B, 1, T)
     q_pos = order_ids[:, :, None]
@@ -735,15 +749,74 @@ def build_script_mask(
     spine_to_spine = q_is_spine & k_is_spine & causal
     branch_to_prefix = (~q_is_spine) & k_is_spine & (k_pos < q_prefix)
     branch_to_own = same_branch & causal
-    if is_audio is not None:
+    if bidirectional:
         # Same branch, both ends audio -> allowed in either direction.
         branch_to_own = branch_to_own | (same_branch & is_audio[:, :, None] & is_audio[:, None, :])
 
     allowed = (spine_to_spine | branch_to_prefix | branch_to_own) & k_valid  # (B, T, T)
+    if text_only:
+        q_aud, k_aud = is_audio[:, :, None], is_audio[:, None, :]
+        allowed = allowed & ~(k_aud & ~q_aud)  # text never reads audio
+        allowed = allowed & (~q_aud | (k_aud & same_branch))  # audio reads only its own branch's audio
 
     additive = torch.zeros_like(allowed, dtype=dtype)
     additive = additive.masked_fill(~allowed, torch.finfo(dtype).min)
     return additive.unsqueeze(1)  # (B, 1, T, T)
+
+
+# Training-time attention scenarios, one per BATCH. ``normal`` is the ordinary SCRIPT rule.
+# ``no_history`` hides the emitted-text history from every branch (it keeps the instruction, so
+# prompt controls still reach the model): each chunk's words are predicted from its audio alone.
+# ``no_audio`` hides all audio: a text-only LM over the same transcripts.
+MASK_MODES = ("normal", "no_history", "no_audio")
+
+
+def history_free_prefix_len(prefix_len: Tensor, seg_ids: Tensor, valid: Tensor) -> Tensor:
+    """Clamp every branch's history prefix to the INSTRUCTION, per row.
+
+    The first chunk of an utterance has no emitted words yet, so its ``prefix_len`` is exactly
+    the instruction length, and that is the minimum over the row's branch tokens. Spine tokens
+    carry ``prefix_len == 0`` and are untouched by the clamp.
+    """
+    branch = (seg_ids > SPINE_SEG_ID) & valid
+    if not bool(branch.any(dim=1).all()):
+        raise ValueError("a row has no valid branch token; cannot locate its instruction length")
+    big = torch.iinfo(prefix_len.dtype).max
+    instr = prefix_len.masked_fill(~branch, big).min(dim=1, keepdim=True).values
+    return torch.minimum(prefix_len, instr)
+
+
+def validate_mask_modes(modes: Sequence[str], probs: Sequence[float], attn_backend: str, twod_layout: bool) -> None:
+    """Fail at construction, not mid-run, if the scenario config cannot be honoured.
+
+    Only the dense, flat/banded training path implements ``no_history`` / ``no_audio``. Any other
+    path would build the ordinary mask and train "normal" while the config says otherwise.
+    """
+    sample_mask_mode(modes, probs, 0)  # names, lengths, weights
+    if set(modes) != {"normal"} and (str(attn_backend or "dense").lower() != "dense" or twod_layout):
+        raise ValueError(
+            "train_mask_modes other than 'normal' need attn_backend='dense' and twod_layout=false: "
+            "the other mask builders do not implement these scenarios and would silently train 'normal'"
+        )
+
+
+def sample_mask_mode(modes: Sequence[str], probs: Sequence[float], step: int, seed: int = 0) -> str:
+    """Draw this step's scenario. Seeded by ``step`` so every rank agrees and a resume replays it."""
+    if len(modes) != len(probs) or not modes:
+        raise ValueError(f"modes and probs must be the same non-zero length, got {len(modes)} and {len(probs)}")
+    bad = [m for m in modes if m not in MASK_MODES]
+    if bad:
+        raise ValueError(f"unknown mask mode(s) {bad}; valid: {MASK_MODES}")
+    total = float(sum(probs))
+    if total <= 0 or any(p < 0 for p in probs):
+        raise ValueError(f"probs must be non-negative with a positive sum, got {list(probs)}")
+    u = random.Random(seed * 1000003 + int(step)).random() * total
+    acc = 0.0
+    for m, p in zip(modes, probs):
+        acc += p
+        if u < acc:
+            return m
+    return modes[-1]
 
 
 @dataclass
@@ -1351,6 +1424,7 @@ def batched_stream_decode_script(
     fusion_stats=None,
     fusion_skip_threshold: float = float("inf"),
     fusion_skipped=None,
+    rolling_history_tokens: int = 0,
 ):
     """Batched greedy SCRIPT decode for ``B`` utterances at once.
 
@@ -1390,6 +1464,10 @@ def batched_stream_decode_script(
             recent N emitted tokens (the instruction is always kept). Bounds the
             per-chunk prefill so cost is linear rather than quadratic in
             duration; all emitted tokens are still returned.
+        rolling_history_tokens: if ``> 0``, keep only the most recent N transcript
+            tokens at every prediction, including tokens from the current chunk.
+            Instruction and audio stay visible. Rebuild the cache when the window
+            moves so retained states cannot carry discarded text forward.
         return_chunk_ids: also return, per emitted token, the chunk index during
             which it was decoded (used for word-level emission-latency metrics).
 
@@ -1397,6 +1475,15 @@ def batched_stream_decode_script(
         ``B`` lists of emitted token ids (flattened across chunks, ``eot``
         excluded), or ``(emitted, chunk_ids)`` when ``return_chunk_ids``.
     """
+    if rolling_history_tokens < 0:
+        raise ValueError("rolling_history_tokens must be nonnegative")
+    if rolling_history_tokens and (
+        max_history_tokens or chat_fusion is not None or read_id is not None or write_id is not None
+    ):
+        raise ValueError(
+            "rolling_history_tokens cannot be combined with max_history_tokens, CHAT fusion, or read/write gates"
+        )
+
     B = len(frames_list)
     if B == 0:
         return ([], []) if return_chunk_ids else []
@@ -1417,81 +1504,14 @@ def batched_stream_decode_script(
     emitted: List[List[int]] = [[] for _ in range(B)]
     chunk_ids: List[List[int]] = [[] for _ in range(B)]
 
-    for k in range(max_chunks):
-        active = [b for b in range(B) if k < num_chunks[b]]
-
-        # ---- ON-DEMAND FUSION -------------------------------------------
-        # Decode the chunk with CHAT alone first. Streams whose weakest step
-        # cleared the threshold keep those tokens and never build a SCRIPT
-        # prompt at all; only the unsure ones fall through to the fused path
-        # below. Safe per chunk because SCRIPT holds no state across chunk
-        # boundaries -- its prompt is rebuilt from text history each time.
-        if chat_fusion is not None and fusion_skip_threshold != float("inf") and active:
-            from nemo.collections.speechlm2.parts.chat_fusion import chat_only_chunk
-
-            pre_toks, pre_worst = chat_only_chunk(
-                chat_fusion,
-                active,
-                k,
-                [list(emitted[b]) for b in active],
-                max_new_tokens=max_new_tokens,
-                margin_threshold=fusion_skip_threshold,
-            )
-            kept, unsure = [], []
-            for i, b in enumerate(active):
-                if pre_worst[i] >= fusion_skip_threshold:
-                    emitted[b].extend(pre_toks[i])
-                    kept.append(b)
-                else:
-                    unsure.append(b)
-            if fusion_skipped is not None:
-                fusion_skipped["skipped"] = fusion_skipped.get("skipped", 0) + len(kept)
-                fusion_skipped["total"] = fusion_skipped.get("total", 0) + len(active)
-            active = unsure
-            if not active:
-                continue
-        # -----------------------------------------------------------------
-        if not active:
-            break
-        na = len(active)
-
-        # --- per-stream prefill: instruction + history + <vs> audio_k <ve> ---
-        seqs: List[List[int]] = []
-        chunk_frames: List[Tensor] = []
-        for b in active:
-            win_end = (k + 1) * chunk_size
-            # Same rule as the training packer, via the shared helper, so the
-            # window cannot drift between training and inference.
-            win_start = audio_window_start(k, _chunk_starts, M, win_end, F)
-            fr = frames_list[b][win_start:win_end].to(device=device, dtype=dtype)
-            # Match TRAINING exactly on the FINAL (partial) chunk. In training every
-            # chunk's audio turn is a full ``chunk_size`` frames and the slots past the
-            # real audio are ZERO-filled by the gather in the model's indexed embed
-            # builder, so a branch always has a full-length window ending in trailing
-            # silence. A raw slice here would truncate that tail, changing both the
-            # audio-token count and the end-of-audio cue relative to training.
-            want = win_end - win_start
-            if fr.shape[0] < want:
-                fr = torch.cat([fr, fr.new_zeros(want - fr.shape[0], fr.shape[1])], dim=0)
-            c = int(fr.shape[0])
-
-            hist = emitted[b]
-            if max_history_tokens and len(hist) > max_history_tokens:
-                hist = hist[-max_history_tokens:]
-            seqs.append(
-                list(instruction_ids_list[b])
-                + list(hist)
-                + [vision_start_id]
-                + [AUDIO_TOKEN_IDX] * c
-                + [vision_end_id]
-            )
-            chunk_frames.append(fr)
-
+    def prefill(seqs, chunk_frames, generated_lengths):
+        """Build a fresh cache for instruction, text history, audio, and any current text."""
+        na = len(seqs)
         L = max(len(s) for s in seqs)
         max_c = max(int(fr.shape[0]) for fr in chunk_frames)
 
-        # Left-pad so every row's LAST position is its <ve> — the shared query
-        # column whose logits predict each stream's first word.
+        # Left-pad so the final column predicts the next token for every row.
+        # It holds <ve> at chunk start and the last generated token on rebuilds.
         input_tokens = torch.full((na, L), pad_id, dtype=torch.long, device=device)
         for i, s in enumerate(seqs):
             input_tokens[i, L - len(s) :] = torch.tensor(s, dtype=torch.long, device=device)
@@ -1534,11 +1554,14 @@ def batched_stream_decode_script(
             hist_len = valid.long().sum(dim=1) - (
                 1 + torch.tensor([int(fr.shape[0]) for fr in chunk_frames], device=device) + 1
             )
-            for i in range(na):
-                h = int(hist_len[i])
+            for i, num_generated in enumerate(generated_lengths):
+                h = int(hist_len[i]) - num_generated
                 c = int(chunk_frames[i].shape[0])
                 tail = torch.arange(-(c + 2), 0, device=device) + h
-                position_ids[i, L - (c + 2) :] = tail
+                audio_end = L - num_generated
+                position_ids[i, audio_end - (c + 2) : audio_end] = tail
+                if num_generated:
+                    position_ids[i, audio_end:] = torch.arange(num_generated, device=device) + h
             position_ids = position_ids - position_ids.min(dim=1, keepdim=True).values
         cur_pos = position_ids[:, -1] + 1  # (na,)
 
@@ -1549,16 +1572,89 @@ def batched_stream_decode_script(
             use_cache=True,
             return_dict=True,
         )
-        cache = out.past_key_values
-        logits = out.logits[:, -1]  # <ve> position -> predicts the first word
-        attn_running = valid.long()
+        return out.past_key_values, out.logits[:, -1], valid.long(), cur_pos
+
+    for k in range(max_chunks):
+        active = [b for b in range(B) if k < num_chunks[b]]
+
+        # ---- ON-DEMAND FUSION -------------------------------------------
+        # Decode the chunk with CHAT alone first. Streams whose weakest step
+        # cleared the threshold keep those tokens and never build a SCRIPT
+        # prompt at all; only the unsure ones fall through to the fused path
+        # below. Safe per chunk because SCRIPT holds no state across chunk
+        # boundaries -- its prompt is rebuilt from text history each time.
+        if chat_fusion is not None and fusion_skip_threshold != float("inf") and active:
+            from nemo.collections.speechlm2.parts.chat_fusion import chat_only_chunk
+
+            pre_toks, pre_worst = chat_only_chunk(
+                chat_fusion,
+                active,
+                k,
+                [list(emitted[b]) for b in active],
+                max_new_tokens=max_new_tokens,
+                margin_threshold=fusion_skip_threshold,
+            )
+            kept, unsure = [], []
+            for i, b in enumerate(active):
+                if pre_worst[i] >= fusion_skip_threshold:
+                    emitted[b].extend(pre_toks[i])
+                    kept.append(b)
+                else:
+                    unsure.append(b)
+            if fusion_skipped is not None:
+                fusion_skipped["skipped"] = fusion_skipped.get("skipped", 0) + len(kept)
+                fusion_skipped["total"] = fusion_skipped.get("total", 0) + len(active)
+            active = unsure
+            if not active:
+                continue
+        # -----------------------------------------------------------------
+        if not active:
+            break
+        na = len(active)
+
+        # --- per-stream prefill: instruction + history + <vs> audio_k <ve> ---
+        seqs: List[List[int]] = []
+        chunk_frames: List[Tensor] = []
+        histories: List[List[int]] = []
+        history_limit = rolling_history_tokens or max_history_tokens
+        for b in active:
+            win_end = (k + 1) * chunk_size
+            # Same rule as the training packer, via the shared helper, so the
+            # window cannot drift between training and inference.
+            win_start = audio_window_start(k, _chunk_starts, M, win_end, F)
+            fr = frames_list[b][win_start:win_end].to(device=device, dtype=dtype)
+            # Match TRAINING exactly on the FINAL (partial) chunk. In training every
+            # chunk's audio turn is a full ``chunk_size`` frames and the slots past the
+            # real audio are ZERO-filled by the gather in the model's indexed embed
+            # builder, so a branch always has a full-length window ending in trailing
+            # silence. A raw slice here would truncate that tail, changing both the
+            # audio-token count and the end-of-audio cue relative to training.
+            want = win_end - win_start
+            if fr.shape[0] < want:
+                fr = torch.cat([fr, fr.new_zeros(want - fr.shape[0], fr.shape[1])], dim=0)
+            c = int(fr.shape[0])
+
+            hist = emitted[b]
+            if history_limit and len(hist) > history_limit:
+                hist = hist[-history_limit:]
+            histories.append(hist)
+            seqs.append(
+                list(instruction_ids_list[b])
+                + list(hist)
+                + [vision_start_id]
+                + [AUDIO_TOKEN_IDX] * c
+                + [vision_end_id]
+            )
+            chunk_frames.append(fr)
+
+        cache, logits, attn_running, cur_pos = prefill(seqs, chunk_frames, [0] * na)
 
         finished = [False] * na
         words: List[List[int]] = [[] for _ in range(na)]
         # Words already emitted by THIS chunk, per stream -- the index the
         # position-dependent penalty is keyed on.
         n_emitted = [0] * na
-        for _ in range(max_new_tokens):
+        for token_index in range(max_new_tokens):
             if chat_fusion is not None:
                 # CHUNK-SYNCHRONOUS JOINT DECODING. Both models are standing on
                 # the same (chunk, history) here -- chunk k, and each stream's
@@ -1609,6 +1705,24 @@ def batched_stream_decode_script(
                         n_emitted[i] += 1
             if all(finished):
                 break
+            if rolling_history_tokens and token_index + 1 == max_new_tokens:
+                break
+            if rolling_history_tokens and any(
+                not finished[i] and len(histories[i]) + len(words[i]) > rolling_history_tokens for i in range(na)
+            ):
+                # Keep the same layout as initial prefill. Earlier-chunk text
+                # stays before the audio; text generated here stays after it.
+                rolling_seqs = []
+                generated_lengths = []
+                for i, b in enumerate(active):
+                    new = words[i][-rolling_history_tokens:]
+                    previous_count = rolling_history_tokens - len(new)
+                    previous = histories[i][-previous_count:] if previous_count else []
+                    audio_width = int(chunk_frames[i].shape[0]) + 2
+                    rolling_seqs.append(list(instruction_ids_list[b]) + previous + seqs[i][-audio_width:] + new)
+                    generated_lengths.append(len(new))
+                cache, logits, attn_running, cur_pos = prefill(rolling_seqs, chunk_frames, generated_lengths)
+                continue
             feed = nxt.clone()
             for i in range(na):
                 if finished[i]:

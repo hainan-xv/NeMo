@@ -185,6 +185,10 @@ read_required_token() {
     tr -d '\r\n' < "$path"
 }
 WANDB="$(read_required_token "$HOME/.wandb_token")"
+# Entity must be PINNED. The corporate API key still defaults to the personal
+# entity, so without this every CHAT run silently lands in personal storage --
+# which is what the SCRIPT bodies already guard against and these did not.
+WANDB_ENTITY_NAME="${WANDB_ENTITY_NAME:-nvidia}"
 HF_TOKEN="$(read_required_token "$HOME/.hf_token")"
 
 # ${HEH} MUST be mounted explicitly here, unlike on DFW. There it lived under
@@ -211,7 +215,7 @@ echo "*******STARTING********" \
 && echo "*** knobs: delay=${DELAY_FRAMES} recover=${RECOVER_WORDS} history_chunks=${HISTORY_CHUNKS} band=${BAND_CHUNKS} band_side=${BAND_SIDE} band_layout=${BAND_LAYOUT} targets=${TARGET_CONSTRUCTION} punct_delay=${DELAY_PUNCT} ***" \
 && echo "*** schedule: epoch=${EPOCH_STEPS} lr=${LR} warmup=${WARMUP_STEPS} max_steps=${MAX_STEPS} ***" \
 && nvidia-smi \
-&& export WANDB_API_KEY=${WANDB} \
+&& export WANDB_API_KEY=${WANDB} WANDB_ENTITY=${WANDB_ENTITY_NAME} \
 && cd /code && export PYTHONPATH="/code/.:\${PYTHONPATH}" \
 && echo "CODE COMMIT:" && git rev-parse HEAD \
 && export HF_HOME="/hfcache/" HF_TOKEN=${HF_TOKEN} HF_HUB_OFFLINE=1 HYDRA_FULL_ERROR=1 \
@@ -274,7 +278,8 @@ print('    tokenizer ->', dst)
     ++exp_manager.max_time_per_run=${MAX_TIME_PER_RUN} \
     ++exp_manager.create_wandb_logger=true \
     ++exp_manager.wandb_logger_kwargs.name=${EXP_NAME} \
-    ++exp_manager.wandb_logger_kwargs.project=${PROJECT_NAME}
+    ++exp_manager.wandb_logger_kwargs.project=${PROJECT_NAME} \
+    ++exp_manager.wandb_logger_kwargs.entity=${WANDB_ENTITY_NAME}
 EOF
 
 srun -o "$OUTFILE" -e "$ERRFILE" --container-image="$CONTAINER" $MOUNTS bash -c "${cmd}"

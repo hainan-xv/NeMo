@@ -223,6 +223,10 @@ class StreamingSTTModelConfig:
     dynamic_chunk_step: Union[int, List[int]] = 1
     audio_tag: str = "<audio>"
     att_context_size: Optional[List[int]] = None
+    # Offline opt-in: honor both configured context values instead of deriving
+    # right context from the LLM chunk size. This must be a dataclass field so
+    # to_dataclass preserves it during base and SCRIPT model construction.
+    att_context_exact: bool = False
     # Decouple the ENCODER look-ahead from the LLM's chunk size.
     #
     # Normally one chunk_size does both jobs: it groups audio frames into LLM
@@ -1616,13 +1620,36 @@ class StreamingSTTModel(LightningModule, HFHubMixin):
         sliding_window_transformer = (
             isinstance(encoder, StreamingTransformerEncoder) and encoder.att_context_style != "chunked_limited"
         )
-        right = 0 if sliding_window_transformer else int(chunk_size) - 1
+        exact_context = bool(getattr(self.core_cfg, "att_context_exact", False))
+        if exact_context:
+            # OPT-IN: use the configured right context verbatim instead of deriving
+            # it from chunk_size. This breaks the streaming contract on purpose --
+            # a window wider than chunk_size-1 lets the encoder see audio that
+            # chunk-by-chunk inference would not have yet, so it is only valid for
+            # OFFLINE arms that already consume the whole utterance up front
+            # (the alternative there being an unlimited [-1,-1] window, which is
+            # strictly more future context than this).
+            #
+            # What it buys: a BOUNDED, symmetric, chunk-independent receptive
+            # field, so the encoder sees the same span regardless of utterance
+            # length -- which an unlimited window cannot provide.
+            right = int(self.core_cfg.att_context_size[1])
+        else:
+            right = 0 if sliding_window_transformer else int(chunk_size) - 1
         new_ctx = [left, right]
         # Set att_context_size directly (rather than set_default_att_context_size)
         # to avoid per-batch "not among supported look-aheads" warnings and to
         # keep att_context_size_all length 1 — otherwise the encoder's training
         # forward would randomly pick a look-ahead, overriding this per-batch value.
         encoder.att_context_size = new_ctx
+        if exact_context and not getattr(self, "_logged_exact_att_context", False):
+            logging.info(
+                "Exact encoder attention active: context=%s style=%s llm_chunk_size=%s",
+                new_ctx,
+                encoder.att_context_style,
+                llm_chunk,
+            )
+            self._logged_exact_att_context = True
         if recompute_streaming:
             # Recompute the cache-aware streaming config from the new look-ahead
             # (needed for streaming inference buffer/cache sizing).

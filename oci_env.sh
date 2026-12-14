@@ -14,9 +14,12 @@
 BRANCH="${BRANCH:-SCRIPT_cc}"
 GITHUB_URL="${GITHUB_URL:-https://github.com/hainan-xv/NeMo.git}"
 
-OCI_HOST="${OCI_HOST:-draco-oci-dc-03.draco-oci-iad.nvidia.com}"
-OCI_USER="${OCI_USER:-hainanx}"
-SSH_KEY="${SSH_KEY:-$HOME/.ssh/draco-rno}"
+# The ~/.ssh/config alias, not a raw hostname -- it carries User, IdentityFile
+# and any ProxyJump, so a cluster migration is a one-line change there rather
+# than an edit here. draco-oci-iad lost its GPU nodes in the 2026-12 migration
+# (167 nodes left, all cpu-*, Gres=(null)); the alias now points at
+# oci-iad-slurm-1. Set OCI_ALIAS=oci_old to reach the old one.
+OCI_ALIAS="${OCI_ALIAS:-oci}"
 
 # The grid checkout. Deliberately distinct from the older NeMo_script_clean tree
 # so a sync (which does `reset --hard`) can never clobber it.
@@ -24,5 +27,5 @@ OCI_REPO="${OCI_REPO:-/lustre/fsw/portfolios/nemotron/users/hainanx/NeMo_SCRIPT_
 
 # Standard ssh invocation used by both scripts.
 oci_ssh() {
-    ssh -i "$SSH_KEY" -o StrictHostKeyChecking=no "${OCI_USER}@${OCI_HOST}" "$@"
+    ssh -o StrictHostKeyChecking=accept-new "${OCI_ALIAS}" "$@"
 }

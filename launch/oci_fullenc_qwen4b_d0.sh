@@ -1,6 +1,13 @@
 #!/bin/bash
-#SBATCH -A nemotron_speechprod_asr
-#SBATCH -J nemotron_speechprod_asr:oci-fullenc-qwen4b-d0
+# Account deliberately nemotron_speech_asr, NOT nemotron_speechprod_asr.
+# Both are available to this user on OCI with the same QOS list, but fairshare
+# differs sharply because prod carries the usage: 0 raw usage / 0.893 fairshare
+# here versus 26.4M / 0.731 on prod (measured 2026-12-10). Priority is dominated
+# by the fairshare component (73,073 of 123,073), so this is worth ~+16k
+# priority, ~13%. EXP_NAME is unchanged, so the run still resumes from its
+# existing checkpoints rather than starting over.
+#SBATCH -A nemotron_speech_asr
+#SBATCH -J nemotron_speech_asr:oci-fullenc-qwen4b-d0
 # DFW's default GPU partition. Unlike OCI there is ONE pool of 1850 nodes rather
 # than batch_block1/3/4, so no comma-list is needed.
 # oci-iad-slurm-1 (the 2026-12 migration target) has a single `batch`

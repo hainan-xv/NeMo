@@ -36,6 +36,7 @@ import torch
 from nemo.collections.speechlm2.data.streaming_stt_dataset import AUDIO_TOKEN_IDX, IGNORE_INDEX
 from nemo.collections.speechlm2.parts.alignments import WordAlignment
 from nemo.collections.speechlm2.parts.script import (
+    MASK_MODES,
     PAD_SEG_ID,
     SPINE_SEG_ID,
     ChunkSpec,
@@ -48,6 +49,9 @@ from nemo.collections.speechlm2.parts.script import (
     build_twod_chunk_example,
     collate_packed_chunk_examples,
     collate_twod_chunk_examples,
+    history_free_prefix_len,
+    sample_mask_mode,
+    validate_mask_modes,
 )
 from nemo.collections.speechlm2.parts.script_messages import get_llm_messages_for_sample
 
@@ -4014,3 +4018,142 @@ def test_training_forward_records_the_attention_context_for_backward():
     # Both training paths (flat and 2-D) record it; backward() consumes it.
     assert src.count("self._train_attn_ctx = (impl,") == 2
     assert "self._train_attn_ctx or (None, None)" in src
+
+
+# ======================================================================
+# Training scenarios: no_history / no_audio
+# ======================================================================
+
+
+def _scenario_batch():
+    # three chunks so the later branches have real history to hide
+    chunks = [ChunkSpec(3, [20, 21]), ChunkSpec(3, [30, 31]), ChunkSpec(3, [40])]
+    ex = build_packed_chunk_example(INSTR, chunks, VS, VE, EOT)
+    return ex, collate_packed_chunk_examples([ex], pad_id=0)
+
+
+def _scenario_allowed(batch, prefix_len=None, **kw):
+    pl = batch.prefix_len if prefix_len is None else prefix_len
+    return build_script_mask(batch.seg_ids, batch.order_ids, pl, batch.valid, torch.float32, **kw)[:, 0] == 0
+
+
+def test_no_history_keeps_only_the_instruction_in_every_branch():
+    ex, batch = _scenario_batch()
+    pl = history_free_prefix_len(batch.prefix_len, batch.seg_ids, batch.valid)
+    branch = batch.seg_ids > SPINE_SEG_ID
+    assert bool((pl[branch] == len(INSTR)).all()), "every branch must keep exactly the instruction"
+    assert bool((pl[~branch] == batch.prefix_len[~branch]).all()), "spine tokens must be untouched"
+
+    normal, nohist = _scenario_allowed(batch), _scenario_allowed(batch, pl)
+    assert (normal | nohist).equal(normal), "no_history may only REMOVE pairs"
+    removed = normal & ~nohist
+    seg = batch.seg_ids[0]
+    qs, ks = torch.where(removed[0])
+    assert bool((seg[ks] == SPINE_SEG_ID).all()) and bool((seg[qs] > SPINE_SEG_ID).all())
+    assert bool((ks >= len(INSTR)).all()), "only history keys (after the instruction) may be removed"
+    # audio and own-branch structure is exactly as before
+    same = (seg[:, None] == seg[None, :]) & (seg[:, None] > SPINE_SEG_ID)
+    assert (nohist[0] & same).equal(normal[0] & same)
+    # the later branches really lost something
+    assert int(removed.sum()) > 0
+
+
+def test_no_history_clamps_per_row_with_different_instruction_lengths_and_padding():
+    a = build_packed_chunk_example([1, 2], [ChunkSpec(2, [20]), ChunkSpec(2, [30])], VS, VE, EOT)
+    b = build_packed_chunk_example([1, 2, 3, 4], [ChunkSpec(2, [20]), ChunkSpec(2, [30])], VS, VE, EOT)
+    batch = collate_packed_chunk_examples([a, b], pad_id=0)
+    pl = history_free_prefix_len(batch.prefix_len, batch.seg_ids, batch.valid)
+    for row, n in ((0, 2), (1, 4)):
+        br = (batch.seg_ids[row] > SPINE_SEG_ID) & batch.valid[row]
+        assert bool((pl[row][br] == n).all()), f"row {row} must clamp to its own instruction length {n}"
+
+
+def test_no_audio_blocks_every_audio_key_for_text_and_leaves_no_empty_row():
+    ex, batch = _scenario_batch()
+    m = _scenario_allowed(batch, is_audio=batch.is_audio, text_only=True, bidirectional_audio=False)[0]
+    aud, seg, valid = batch.is_audio[0], batch.seg_ids[0], batch.valid[0]
+    assert not bool(m[~aud][:, aud].any()), "a text query must never attend an audio key"
+    # audio queries read only their own branch's audio, causally (bidirectional_audio=False)
+    qa = torch.where(aud)[0]
+    for q in qa.tolist():
+        ks = torch.where(m[q])[0]
+        assert len(ks) >= 1 and bool(aud[ks].all()) and bool((seg[ks] == seg[q]).all()) and bool((ks <= q).all())
+    assert bool(m[valid].any(dim=1).all()), "a fully masked row would be NaN under softmax"
+    # text-to-text structure is exactly the ordinary rule
+    normal = _scenario_allowed(batch)[0]
+    tt = ~aud[:, None] & ~aud[None, :]
+    assert (m & tt).equal(normal & tt)
+
+
+def test_no_audio_does_not_silently_turn_on_bidirectional_audio():
+    ex, batch = _scenario_batch()
+    causal = _scenario_allowed(batch, is_audio=batch.is_audio, text_only=True, bidirectional_audio=False)[0]
+    aud = batch.is_audio[0]
+    ks = torch.arange(len(aud))
+    assert not bool((causal & aud[:, None] & aud[None, :] & (ks[None, :] > ks[:, None])).any())
+
+
+def test_normal_mode_mask_is_unchanged_by_the_new_arguments():
+    ex, batch = _scenario_batch()
+    args = (batch.seg_ids, batch.order_ids, batch.prefix_len, batch.valid, torch.float32)
+    assert build_script_mask(*args).equal(build_script_mask(*args, text_only=False, bidirectional_audio=False))
+    assert build_script_mask(*args, is_audio=batch.is_audio).equal(
+        build_script_mask(*args, is_audio=batch.is_audio, bidirectional_audio=True)
+    )
+
+
+def test_text_only_without_is_audio_is_refused():
+    ex, batch = _scenario_batch()
+    with pytest.raises(ValueError):
+        build_script_mask(batch.seg_ids, batch.order_ids, batch.prefix_len, batch.valid, torch.float32, text_only=True)
+
+
+def test_sample_mask_mode_is_deterministic_weighted_and_validated():
+    modes, probs = ["normal", "no_history", "no_audio"], [0.5, 0.25, 0.25]
+    draws = [sample_mask_mode(modes, probs, step) for step in range(4000)]
+    assert draws == [sample_mask_mode(modes, probs, step) for step in range(4000)], "same step, same draw"
+    freq = {m: draws.count(m) / len(draws) for m in modes}
+    assert abs(freq["normal"] - 0.5) < 0.04 and abs(freq["no_history"] - 0.25) < 0.04
+    assert set(draws) <= set(MASK_MODES)
+    assert sample_mask_mode(["no_audio"], [1.0], 123) == "no_audio"
+    assert draws != [sample_mask_mode(modes, probs, step, seed=1) for step in range(4000)], "seed must matter"
+    for bad in (
+        dict(modes=["nope"], probs=[1.0]),
+        dict(modes=["normal"], probs=[1.0, 2.0]),
+        dict(modes=[], probs=[]),
+        dict(modes=["normal"], probs=[0.0]),
+        dict(modes=["normal"], probs=[-1.0]),
+    ):
+        with pytest.raises(ValueError):
+            sample_mask_mode(bad["modes"], bad["probs"], 0)
+
+
+@pytest.mark.parametrize("mode", ["normal", "no_history", "no_audio"])
+def test_training_attention_honours_the_scenario(mode):
+    """The model-level mask must differ per scenario exactly as the pure builder says."""
+    from nemo.collections.speechlm2.models.script_model import ScriptSTTModel
+
+    ex, batch = _scenario_batch()
+    fake = ScriptSTTModel.__new__(ScriptSTTModel)
+    fake._attn_backend, fake._bidirectional_audio, fake._mask_mode = "dense", False, mode
+    impl, mask = ScriptSTTModel._training_attention(fake, batch, torch.float32)
+    assert impl == "eager"
+    got = mask[:, 0] == 0
+    normal = _scenario_allowed(batch)
+    if mode == "normal":
+        assert got.equal(normal)
+    elif mode == "no_history":
+        assert (normal | got).equal(normal) and int((normal & ~got).sum()) > 0
+    else:
+        aud = batch.is_audio[0]
+        assert not bool(got[0][~aud][:, aud].any()) and bool(got[0][batch.valid[0]].any(dim=1).all())
+
+
+def test_scenarios_other_than_normal_are_refused_off_the_dense_backend():
+    validate_mask_modes(["normal", "no_audio"], [1, 1], "dense", False)
+    validate_mask_modes(["normal"], [1], "flex", True)  # all-normal is always fine
+    for backend, twod in (("flex", False), ("script", False), ("dense", True)):
+        with pytest.raises(ValueError, match="dense"):
+            validate_mask_modes(["normal", "no_history"], [1, 1], backend, twod)
+    with pytest.raises(ValueError):
+        validate_mask_modes(["bogus"], [1], "dense", False)

@@ -30,11 +30,15 @@ from nemo.collections.speechlm2.models.streaming_stt_model import StreamingSTTMo
 from nemo.collections.speechlm2.parts.metrics.wer import WER
 from nemo.collections.speechlm2.parts.optim_setup import is_frozen
 from nemo.collections.speechlm2.parts.script import (
+    MASK_MODES,
     batched_stream_decode_script,
     broadcast_spine_cache,
     build_script_mask,
     build_spine_mask,
     build_twod_branch_mask,
+    history_free_prefix_len,
+    sample_mask_mode,
+    validate_mask_modes,
 )
 from nemo.collections.speechlm2.parts.script_attention import script_attention_plan
 from nemo.collections.speechlm2.parts.script_banded import NEG_INF, banded_forward, span_scores
@@ -185,6 +189,15 @@ class ScriptSTTModelConfig(StreamingSTTModelConfig):
     attn_backend: str = "dense"
     activation_checkpointing: bool = False
     bidirectional_audio: bool = False
+    # TRAINING SCENARIOS. Each optimizer step draws ONE scenario for the whole batch from
+    # ``train_mask_modes`` with weights ``train_mask_probs``: "normal" (the ordinary SCRIPT rule),
+    # "no_history" (branches cannot see the emitted-text history, only the instruction, so each
+    # chunk is predicted from its audio alone), "no_audio" (no text query can see audio: a
+    # text-only LM over the same transcripts). ``None`` keeps every step "normal". Training only;
+    # decoding is unchanged. Dense attention backend, flat/banded layouts only.
+    train_mask_modes: Optional[List[str]] = None
+    train_mask_probs: Optional[List[float]] = None
+    train_mask_seed: int = 0
     # MODALITY-LOCAL EARLY LAYERS. For the first ``modality_local_layers`` LLM layers,
     # audio attends ONLY to audio in its own branch -- not to the emitted-text prefix,
     # and not to the [vs]/[ve]/span tokens beside it. Later layers use the ordinary
@@ -500,6 +513,14 @@ class ScriptSTTModel(StreamingSTTModel):
         # activation-checkpoint recompute in backward() can re-enter the same one.
         self._train_attn_ctx = None
         self._train_is_audio = None
+        self._mask_mode = "normal"
+        modes = list(self.core_cfg.train_mask_modes) if self.core_cfg.train_mask_modes else None
+        if modes is not None:
+            probs = list(self.core_cfg.train_mask_probs) if self.core_cfg.train_mask_probs else [1.0] * len(modes)
+            validate_mask_modes(modes, probs, self.core_cfg.attn_backend, self.core_cfg.twod_layout)
+            self._mask_modes, self._mask_probs = modes, probs
+        else:
+            self._mask_modes = self._mask_probs = None
         self._attn_backend = str(self.core_cfg.attn_backend or "dense").lower()
         if self._attn_backend not in ("dense", "flex", "script"):
             raise ValueError(f"attn_backend must be dense|flex|script, got {self._attn_backend!r}")
@@ -890,13 +911,22 @@ class ScriptSTTModel(StreamingSTTModel):
             return "flex_attention", block_mask
         if self._attn_backend == "script":
             return "script", None
+        mode = getattr(self, "_mask_mode", "normal")
+        if mode == "no_history":
+            prefix_len = history_free_prefix_len(batch.prefix_len, batch.seg_ids, batch.valid)
+        else:
+            prefix_len = batch.prefix_len
+        if mode == "no_audio" and batch.is_audio is None:
+            raise ValueError("train mask mode 'no_audio' needs ScriptBatch.is_audio, and it is None")
         return "eager", build_script_mask(
             batch.seg_ids,
             batch.order_ids,
-            batch.prefix_len,
+            prefix_len,
             batch.valid,
             dtype,
-            is_audio=batch.is_audio if self._bidirectional_audio else None,
+            is_audio=batch.is_audio if (self._bidirectional_audio or mode == "no_audio") else None,
+            text_only=(mode == "no_audio"),
+            bidirectional_audio=self._bidirectional_audio,
         )
 
     # ------------------------------------------------------------------
@@ -1976,6 +2006,12 @@ class ScriptSTTModel(StreamingSTTModel):
         )
         self._last_chunk_size = batch.chunk_size
 
+        if self._mask_modes is not None:
+            self._mask_mode = sample_mask_mode(
+                self._mask_modes, self._mask_probs, int(getattr(self, "global_step", 0)), self.core_cfg.train_mask_seed
+            )
+            self.log("train_mask_mode", float(MASK_MODES.index(self._mask_mode)), on_step=True)
+
         if self._loss_type == "banded":
             return self._banded_training_step(batch, batch_idx)
         if self._twod_layout:
@@ -2408,6 +2444,9 @@ class ScriptSTTModel(StreamingSTTModel):
         streaming_encode = bool(generation_kwargs.pop("streaming_encode", False))
         state_machine = bool(generation_kwargs.pop("use_state_machine_inference", False))
         max_history_tokens = int(generation_kwargs.pop("max_history_tokens", self.core_cfg.max_history_tokens))
+        rolling_history_tokens = int(generation_kwargs.pop("rolling_history_tokens", 0))
+        if rolling_history_tokens and (state_machine or history_text is not None):
+            raise ValueError("rolling_history_tokens requires batched decoding without a supplied history_text")
         # Chunk-synchronous joint decoding with a CHAT transducer. Off unless a
         # scorer is supplied, so the production decode path is unchanged.
         chat_fusion = generation_kwargs.pop("chat_fusion", None)
@@ -2514,6 +2553,7 @@ class ScriptSTTModel(StreamingSTTModel):
             **({"return_chunk_ids": True} if return_chunk_ids else {}),
             **({"emission_penalty": emission_penalty} if emission_penalty else {}),
             **({"emission_penalty_lambda": emission_penalty_lambda} if emission_penalty_lambda else {}),
+            **({"rolling_history_tokens": rolling_history_tokens} if rolling_history_tokens else {}),
         )
         chunk_ids = None
         if return_chunk_ids:

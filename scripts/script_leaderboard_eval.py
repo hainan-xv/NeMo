@@ -265,6 +265,8 @@ def build_gen_kwargs(args) -> dict:
     )
     if args.max_history_tokens > 0:
         kwargs["max_history_tokens"] = args.max_history_tokens
+    if args.rolling_history_tokens:
+        kwargs["rolling_history_tokens"] = args.rolling_history_tokens
     if args.emit_chunk_ids:
         kwargs["return_chunk_ids"] = True
     if args.emission_penalty_lambda:
@@ -406,6 +408,9 @@ def parse_args():
     )
     p.add_argument(
         "--max_history_tokens", type=int, default=0, help="cap conditioning history; 0 = model config default"
+    )
+    p.add_argument(
+        "--rolling_history_tokens", type=int, default=0, help="cap transcript context at every token; 0 = off"
     )
     p.add_argument(
         "--emission_penalty_lambda",

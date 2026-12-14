@@ -14,6 +14,7 @@
 
 import logging
 import math
+import os
 import random
 import re
 import warnings
@@ -25,7 +26,7 @@ import torch
 import torch.nn.functional as F
 import torch.utils.data
 from lhotse import CutSet
-from lhotse.dataset.collation import collate_audio
+from lhotse.dataset import AudioSamples
 from omegaconf import DictConfig, ListConfig
 from torch.nn import CrossEntropyLoss
 from torch.nn.utils.rnn import pad_sequence
@@ -1000,6 +1001,37 @@ class StreamingSTTDataset(torch.utils.data.Dataset):
         """
         self.defer_get_batch = defer_get_batch
         self.tokenizer = tokenizer
+
+        # Audio loading goes through AudioSamples rather than collate_audio so that
+        # USE_AIS_GET_BATCH=true can turn on Lhotse's AIStore Get-Batch path: one
+        # batched request per minibatch for the objects actually needed, instead of
+        # streaming a whole tar shard per worker. That matters on AIStore-backed
+        # grids (OCI), where a connection reset mid-stream forces the entire shard
+        # to be re-read -- measured on job 583441 as 11% of steps consuming 67% of
+        # step time, with 30-44s outliers against a 1.0s median.
+        #
+        # AudioSamples(fault_tolerant=True) returns the same (audio, audio_lens,
+        # cuts) triple that collate_audio(cuts, fault_tolerant=True) did, so this is
+        # a drop-in at the call site.
+        #
+        # LazyNeMoTarredIterator reads USE_AIS_GET_BATCH itself and switches to
+        # URL-backed cuts when it is set; without the matching loader here those
+        # cuts would be fetched one object at a time. The two must agree, which is
+        # why this wiring exists at all.
+        self.use_ais_get_batch = os.environ.get("USE_AIS_GET_BATCH", "False").lower() == "true"
+        try:
+            # TypeError: Lhotse < 1.32.0 has no use_batch_loader argument.
+            # ValueError: Lhotse builds the AIStore client EAGERLY here and raises if
+            # AIS_ENDPOINT is unset, so a grid without AIStore (DFW) must not hard-fail
+            # just because the flag leaked into the environment.
+            self.load_audio = AudioSamples(fault_tolerant=True, use_batch_loader=self.use_ais_get_batch)
+        except (TypeError, ValueError) as e:
+            if self.use_ais_get_batch:
+                logging.warning(
+                    f"AIS batch loading requested (USE_AIS_GET_BATCH=true) but unavailable ({e}); "
+                    "falling back to per-shard streaming. Needs Lhotse >= 1.32.0 and AIS_ENDPOINT set."
+                )
+            self.load_audio = AudioSamples(fault_tolerant=True)
         self.cfg: StreamingSTTDataConfig = to_dataclass(StreamingSTTDataConfig, cfg)
         # Unescape Python escape sequences (e.g. "\\n" → "\n") because Hydra/OmegaConf
         # loads YAML strings literally without interpreting backslash escapes.
@@ -1115,7 +1147,7 @@ class StreamingSTTDataset(torch.utils.data.Dataset):
 
     def __getitem__(self, cuts: CutSet) -> StreamingSTTBatch | None:
         try:
-            audios, audio_lens, cuts = collate_audio(cuts, fault_tolerant=True)
+            audios, audio_lens, cuts = self.load_audio(cuts)
         except Exception as e:
             logging.warning(f"Error collating audio from cuts: {e}")
             return None
