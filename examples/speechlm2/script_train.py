@@ -172,7 +172,7 @@ def _init_from_chat_nemo(model, path: str) -> None:
         logging.warning("init_chat_from_nemo: skipped %s (%s)", nk, why)
 
 
-def _init_from_ckpt(model, path: str) -> None:
+def _init_from_ckpt(model, path: str, include_prefixes=None) -> None:
     """Load WEIGHTS ONLY from a training checkpoint, discarding optimizer state.
 
     This is an INITIALISATION, not a resume: the step counter, LR schedule and
@@ -188,6 +188,13 @@ def _init_from_ckpt(model, path: str) -> None:
     """
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
     src = ckpt.get("state_dict", ckpt)
+    if include_prefixes:
+        # A donor with a DIFFERENT LLM (e.g. a Qwen run seeding a Gemma one): take only the named parts. Without
+        # this, any donor tensor that happens to share a name AND a shape would silently overwrite the new LLM.
+        prefixes = tuple(str(p) for p in include_prefixes)
+        kept = {k: v for k, v in src.items() if k.startswith(prefixes)}
+        logging.info("init_from_ckpt: %d/%d donor tensors kept by prefixes %s", len(kept), len(src), list(prefixes))
+        src = kept
     tgt = model.state_dict()
     extra = getattr(model, "extra_init_keys", None)
     if extra is not None:
@@ -380,7 +387,7 @@ def train(cfg):
 
     init_ckpt = cfg.get("init_from_ckpt", None)
     if init_ckpt:
-        _init_from_ckpt(model, str(init_ckpt))
+        _init_from_ckpt(model, str(init_ckpt), cfg.get("init_from_ckpt_prefixes", None))
 
     trainer.fit(model, datamodule)
 

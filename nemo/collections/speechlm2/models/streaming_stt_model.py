@@ -49,6 +49,7 @@ from nemo.collections.speechlm2.parts.alignments import ForcedAligner
 from nemo.collections.speechlm2.parts.hf_hub import HFHubMixin
 from nemo.collections.speechlm2.parts.lora import maybe_install_lora
 from nemo.collections.speechlm2.parts.optim_setup import configure_optimizers, is_frozen
+from nemo.collections.speechlm2.parts.gemma4 import install_ple_lookup
 from nemo.collections.speechlm2.parts.pretrained import load_pretrained_hf, move_embedding, setup_perception
 from nemo.collections.speechlm2.parts.utils import freeze_module, to_dataclass, unfreeze_module
 from nemo.utils import logging
@@ -413,6 +414,9 @@ class StreamingSTTModel(LightningModule, HFHubMixin):
         # Separate embedding layer to avoid FSDP/TP conflicts (same pattern as SALM)
         self.embed_tokens = self.llm.model.embed_tokens
         del self.llm.model.embed_tokens
+        # Gemma 4 only: per-layer embeddings need token ids, but SCRIPT hands the LLM embeddings (text rows mixed
+        # with audio frames). No-op for every other LLM.
+        install_ple_lookup(self.llm, self.embed_tokens)
 
         # Optional: swap the text vocabulary for the ASR encoder's. Done here --
         # after _register_special_tokens(), so every special string the model
@@ -791,6 +795,12 @@ class StreamingSTTModel(LightningModule, HFHubMixin):
             freeze_module(self.embed_tokens)
         else:
             unfreeze_module(self.embed_tokens)
+
+        # Gemma 4's per-layer embedding table lives inside llm.model and is far larger than everything else; keep it
+        # frozen unless explicitly asked (core_cfg is the SCRIPT config for SCRIPT models, a plain getattr here).
+        ple = getattr(self.llm.model, "embed_tokens_per_layer", None)
+        if ple is not None and not getattr(self.core_cfg, "train_per_layer_embeddings", False):
+            freeze_module(ple)
 
         # Aux chunk-boundary classifier (backbone + linear head). Only present
         # when use_chunk_classifier is True.

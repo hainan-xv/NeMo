@@ -163,6 +163,10 @@ class ScriptSTTDataConfig(StreamingSTTDataConfig):
     twod_layout: bool = False
     chunk_size_seed: int = 1234
     read_write: bool = False
+    # Audio span delimiters. Empty = the class default (Qwen's <|vision_start|>/<|vision_end|>). They must be single
+    # in-vocabulary tokens; Gemma 4 has <|audio> / <audio|>.
+    audio_open_token: str = ""
+    audio_close_token: str = ""
     read_token: str = "<|box_start|>"
     write_token: str = "<|box_end|>"
     gate_in_history: bool = False
@@ -319,6 +323,10 @@ class ScriptSTTDataset(StreamingSTTDataset):
             )
 
         hf_tok = self.tokenizer.tokenizer
+        if self.cfg.audio_open_token:
+            self.audio_open_token = self.cfg.audio_open_token
+        if self.cfg.audio_close_token:
+            self.audio_close_token = self.cfg.audio_close_token
 
         # Does a leading space become its own token? SentencePiece: yes (the
         # boundary is already in the piece). Byte-level BPE: no (folded in).

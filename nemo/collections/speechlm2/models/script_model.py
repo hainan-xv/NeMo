@@ -27,6 +27,7 @@ from transformers import GenerationConfig
 from nemo.collections.speechlm2.data.script_dataset import ScriptBatch, ScriptSTTDataset
 from nemo.collections.speechlm2.data.streaming_stt_dataset import AUDIO_TOKEN_IDX, IGNORE_INDEX
 from nemo.collections.speechlm2.models.streaming_stt_model import StreamingSTTModel, StreamingSTTModelConfig
+from nemo.collections.speechlm2.parts.gemma4 import is_gemma4, per_layer_type_masks, softcap
 from nemo.collections.speechlm2.parts.metrics.wer import WER
 from nemo.collections.speechlm2.parts.optim_setup import is_frozen
 from nemo.collections.speechlm2.parts.script import (
@@ -187,6 +188,12 @@ class ScriptSTTModelConfig(StreamingSTTModelConfig):
     twod_layout: bool = False
     twod_branch_micro_batch: int = 0
     attn_backend: str = "dense"
+    # Gemma 4 only: train the per-layer embedding table (2.35B parameters for E2B). Off by default -- its gradient is dense
+    # and would dwarf everything else in the optimizer.
+    train_per_layer_embeddings: bool = False
+    # Audio span delimiters; must equal data.dataset's. Empty = ScriptSTTDataset's default (Qwen's vision tokens).
+    audio_open_token: str = ""
+    audio_close_token: str = ""
     activation_checkpointing: bool = False
     bidirectional_audio: bool = False
     # TRAINING SCENARIOS. Each optimizer step draws ONE scenario for the whole batch from
@@ -524,6 +531,17 @@ class ScriptSTTModel(StreamingSTTModel):
         self._attn_backend = str(self.core_cfg.attn_backend or "dense").lower()
         if self._attn_backend not in ("dense", "flex", "script"):
             raise ValueError(f"attn_backend must be dense|flex|script, got {self._attn_backend!r}")
+        self._gemma4 = is_gemma4(self.llm)
+        if self._gemma4:
+            if self._attn_backend != "dense":
+                raise ValueError(
+                    f"attn_backend={self._attn_backend!r} is not supported with Gemma 4: its sliding-window layers need "
+                    "a per-layer-type mask, which only the dense backend builds. Use attn_backend=dense."
+                )
+            if self.core_cfg.twod_layout:
+                raise ValueError(
+                    "twod_layout is not supported with Gemma 4 (shared spine KV cache vs KV-shared layers)"
+                )
         if self._attn_backend == "script":
             from nemo.collections.speechlm2.parts.script_attention import register_script_attention
 
@@ -536,8 +554,12 @@ class ScriptSTTModel(StreamingSTTModel):
         # Audio-span delimiters and end-of-turn token, resolved once. These must
         # match ScriptSTTDataset, which builds the training layout with them.
         hf_tok = self.tokenizer.tokenizer
-        self._vision_start_id = hf_tok.convert_tokens_to_ids(ScriptSTTDataset.audio_open_token)
-        self._vision_end_id = hf_tok.convert_tokens_to_ids(ScriptSTTDataset.audio_close_token)
+        self._vision_start_id = hf_tok.convert_tokens_to_ids(
+            self.core_cfg.audio_open_token or ScriptSTTDataset.audio_open_token
+        )
+        self._vision_end_id = hf_tok.convert_tokens_to_ids(
+            self.core_cfg.audio_close_token or ScriptSTTDataset.audio_close_token
+        )
         self._eot_id = hf_tok.eos_token_id
         if self._eot_id is None:
             raise ValueError("Tokenizer has no eos_token_id; it is required as the branch end-of-turn token.")
@@ -800,6 +822,12 @@ class ScriptSTTModel(StreamingSTTModel):
             raise ValueError(
                 "a (local, full) mask pair reached _llm_forward -- the caller did not enter "
                 "_per_layer_masks(), so modality_local_layers would be silently wrong."
+            )
+        mask = kwargs.get("attention_mask")
+        if self._gemma4 and isinstance(mask, Tensor) and mask.dim() == 4:
+            # SCRIPT's own 4D mask would otherwise be used by EVERY layer, turning Gemma's sliding-window layers global.
+            kwargs["attention_mask"] = per_layer_type_masks(
+                mask, kwargs["position_ids"], int(self.llm.config.sliding_window)
             )
         return super()._llm_forward(**kwargs)
 
@@ -1144,7 +1172,7 @@ class ScriptSTTModel(StreamingSTTModel):
         step = int(chunk) if chunk and chunk > 0 else M
         tok_parts, stop_parts = [], []
         for i in range(0, M, step):
-            lg = head(hs[:, i : i + step]).float()
+            lg = softcap(head(hs[:, i : i + step]).float(), getattr(self.llm.config, "final_logit_softcapping", None))
             lse = torch.logsumexp(lg, dim=-1)
             stop_parts.append(lg[..., self._eot_id] - lse)
             t = tgt[:, i : i + step]

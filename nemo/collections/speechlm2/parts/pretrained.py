@@ -21,6 +21,8 @@ from peft import PeftModel
 from safetensors.torch import load_file
 from transformers import AutoConfig, AutoModelForCausalLM
 
+from nemo.collections.speechlm2.parts.gemma4 import is_gemma4_config, load_gemma4_text
+
 from nemo.collections.asr.models import ASRModel
 from nemo.collections.asr.modules.parallel_expert_encoder import ParallelExpertEncoderPT
 from nemo.collections.speechlm2.modules import AudioPerceptionModule
@@ -57,12 +59,15 @@ def load_pretrained_hf(
         dtype: Data type for the model
         trust_remote_code: Whether to trust remote code when loading model (needed for some models like Nemotron)
     """
+    config = AutoConfig.from_pretrained(model_path_or_name, trust_remote_code=trust_remote_code)
+    if is_gemma4_config(config):
+        # A multimodal checkpoint: AutoModelForCausalLM would load NONE of its text weights and say nothing.
+        return load_gemma4_text(model_path_or_name, dtype=dtype, pretrained_weights=pretrained_weights)
     if pretrained_weights:
         return AutoModelForCausalLM.from_pretrained(
             model_path_or_name, dtype=dtype, trust_remote_code=trust_remote_code
         )
     else:
-        config = AutoConfig.from_pretrained(model_path_or_name, trust_remote_code=trust_remote_code)
         return AutoModelForCausalLM.from_config(config, dtype=dtype, trust_remote_code=trust_remote_code)
 
 
