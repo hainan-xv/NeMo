@@ -52,8 +52,8 @@ CONFIG_NAME="${CONFIG_NAME:-streaming_stt_granary2_full_joint_ctc_script_fastslo
 EXP_NAME="${EXP_NAME:-dfw_joint_ctc_phase1_pnc_q06}"
 
 MAX_STEPS="${MAX_STEPS:-50000}"
-LR="${LR:-5e-5}"
-WARMUP_STEPS="${WARMUP_STEPS:-2000}"
+LR="${LR:-3e-4}"
+WARMUP_STEPS="${WARMUP_STEPS:-1000}"
 VAL_CHECK_INTERVAL="${VAL_CHECK_INTERVAL:-2000}"
 CREATE_WANDB="${CREATE_WANDB:-true}"
 
