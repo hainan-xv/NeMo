@@ -21,7 +21,7 @@ mkdir -p "$OVERLAY" "$(dirname "$DEST")"
 srun --container-image=${HEH}/containers/nemo-26.02-streaming-speechlm.sqsh \
      --container-mounts=/scratch:/scratch,/scratch:/lustre \
      bash -lc "unset HF_HUB_OFFLINE; set -e
-       python -m pip install --no-deps --upgrade --target ${OVERLAY} transformers==${TF_VERSION} huggingface_hub==${HUB_VERSION}
+       python -m pip install --no-deps --upgrade --target ${OVERLAY} transformers==${TF_VERSION} huggingface_hub==${HUB_VERSION} safetensors==0.8.0 regex==2026.7.19
        echo '=== overlay import check (overlay FIRST on the path) ==='
        PYTHONPATH=${OVERLAY} python -c \"
 import transformers, huggingface_hub, tokenizers, safetensors
