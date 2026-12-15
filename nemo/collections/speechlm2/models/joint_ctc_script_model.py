@@ -105,6 +105,11 @@ class JointCTCScriptModel(ScriptSTTModel):
         # receives -- so it is hooked there rather than at the encoder. A forward hook
         # rather than a plumbed return value because perception is reached from
         # several SCRIPT call paths; the hook covers all of them.
+        # script_grad_to_encoder=False: the frames SCRIPT consumes are DETACHED, so only the CTC loss
+        # trains the encoder (and the adapter) while SCRIPT's gradient stops at proj and updates the
+        # LLM side only. Without this, a fresh LLM's large early SCRIPT gradients drag the shared
+        # encoder away from what the CTC head was fit to.
+        self.script_grad_to_encoder = bool(ctc_cfg.get("script_grad_to_encoder", True))
         self._cap_enc: Optional[torch.Tensor] = None
         self._cap_enc_len: Optional[torch.Tensor] = None
         self.perception.modality_adapter.register_forward_hook(self._capture_frames)
@@ -120,10 +125,17 @@ class JointCTCScriptModel(ScriptSTTModel):
     # Frame capture and CTC pieces
     # ------------------------------------------------------------------
 
-    def _capture_frames(self, _module, _args, output) -> None:
-        """Stash the adapter's ``(B, D, T)`` output and its lengths."""
+    def _capture_frames(self, _module, _args, output):
+        """Stash the adapter's ``(B, D, T)`` output and its lengths.
+
+        The stash keeps its autograd graph (the CTC loss trains the encoder through it). When
+        ``script_grad_to_encoder`` is False the value RETURNED to the rest of perception is a detached
+        view, so SCRIPT's gradient stops there.
+        """
         if isinstance(output, (tuple, list)) and len(output) >= 2:
             self._cap_enc, self._cap_enc_len = output[0], output[1]
+            if not self.script_grad_to_encoder:
+                return (output[0].detach(), *output[1:])
 
     def _ctc_logits(self, enc: torch.Tensor) -> torch.Tensor:
         """``(B, D, T)`` frames -> ``(B, T, V+1)`` logits."""

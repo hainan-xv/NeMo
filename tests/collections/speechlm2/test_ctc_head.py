@@ -153,6 +153,7 @@ def _model(sp, d=8):
     m.ctc_loss_weight = 1.0
     m.ctc_head = nn.Linear(d, m.ctc_vocab_size + 1)
     m._cap_enc = m._cap_enc_len = None
+    m.script_grad_to_encoder = True
     return m
 
 
@@ -234,7 +235,9 @@ def test_ctc_only_training_step_skips_script_entirely(sp, monkeypatch):
         m._cap_enc, m._cap_enc_len = torch.randn(1, 8, 20, requires_grad=True), torch.tensor([20])
 
     m.perception = SimpleNamespace(preprocessor=_Frozen(), encoder=_Frozen(), __call__=None)
-    m.perception = type("P", (), {"preprocessor": _Frozen(), "encoder": _Frozen(), "__call__": staticmethod(perception)})()
+    m.perception = type(
+        "P", (), {"preprocessor": _Frozen(), "encoder": _Frozen(), "__call__": staticmethod(perception)}
+    )()
     m.llm = _Frozen()
     m._disarm_ddp_reducer = lambda: None
     m._set_encoder_att_context = lambda *a, **k: calls.__setitem__("att", calls["att"] + 1)
@@ -244,7 +247,11 @@ def test_ctc_only_training_step_skips_script_entirely(sp, monkeypatch):
         JointCTCScriptModel.__mro__[1], "_training_step_inner", lambda *a, **k: pytest.fail("SCRIPT forward ran")
     )
     batch = SimpleNamespace(
-        cuts=_cuts("hello world"), chunk_size=14, first_chunk_size=None, audios=torch.zeros(1, 10), audio_lens=torch.tensor([10])
+        cuts=_cuts("hello world"),
+        chunk_size=14,
+        first_chunk_size=None,
+        audios=torch.zeros(1, 10),
+        audio_lens=torch.tensor([10]),
     )
     out = m._training_step_inner(batch, 0)
     assert calls["perception"] == 1 and calls["att"] == 1
@@ -253,3 +260,42 @@ def test_ctc_only_training_step_skips_script_entirely(sp, monkeypatch):
     out["loss"].backward()
     assert m.ctc_head.weight.grad is not None
 
+
+class _Adapter(nn.Module):
+    """Identity adapter with the (frames, lengths) signature the hook sees."""
+
+    def forward(self, audio_signal, length):
+        return audio_signal, length
+
+
+def _run_two_heads(sp, script_grad_to_encoder):
+    """encoder -> adapter(hooked) -> proj (SCRIPT side), with the CTC head reading the capture."""
+    torch.manual_seed(0)
+    d = 8
+    m = _model(sp, d)
+    m.script_grad_to_encoder = script_grad_to_encoder
+    enc, adapter, proj = nn.Linear(d, d), _Adapter(), nn.Linear(d, 3)
+    adapter.register_forward_hook(m._capture_frames)
+    x = torch.randn(2, 12, d)
+    frames = enc(x).transpose(1, 2)  # (B, D, T)
+    out, _ = adapter(frames, torch.tensor([12, 12]))
+    script_loss = proj(out.transpose(1, 2)).pow(2).mean()  # stands in for the SCRIPT loss
+    return m, enc, proj, script_loss
+
+
+def test_script_gradient_reaches_the_encoder_by_default(sp):
+    m, enc, proj, script_loss = _run_two_heads(sp, True)
+    script_loss.backward()
+    assert enc.weight.grad is not None and enc.weight.grad.abs().sum() > 0
+
+
+def test_detached_script_path_leaves_the_encoder_to_ctc_alone(sp):
+    m, enc, proj, script_loss = _run_two_heads(sp, False)
+    script_loss.backward()
+    assert proj.weight.grad is not None and proj.weight.grad.abs().sum() > 0  # SCRIPT still trains its own side
+    assert enc.weight.grad is None  # ...and nothing flows back into the encoder
+    # The capture kept its graph, so the CTC loss is what trains the encoder.
+    ctc = m._ctc_logits(m._cap_enc).pow(2).mean()
+    ctc.backward()
+    assert enc.weight.grad is not None and enc.weight.grad.abs().sum() > 0
+    assert m.ctc_head.weight.grad is not None

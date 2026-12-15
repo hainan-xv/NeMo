@@ -43,11 +43,13 @@ PROJECT_NAME="${PROJECT_NAME:-SpeechlmScript2}"
 
 CONFIG_PATH=/code/examples/speechlm2/conf
 CONFIG_NAME="${CONFIG_NAME:-streaming_stt_granary2_full_joint_ctc_script_fastslow}"
-EXP_NAME="${EXP_NAME:-dfw_joint_ctc_script_from_p1_q06_n2}"   # distinct from the 4-node arm: same dir would resume/overwrite it
+EXP_NAME="${EXP_NAME:-dfw_joint_ctc_script_sg_q06_n2}"   # distinct from the 4-node arm: same dir would resume/overwrite it
 
 MAX_STEPS="${MAX_STEPS:-500000}"
 LR="${LR:-1e-4}"
 WARMUP_STEPS="${WARMUP_STEPS:-2000}"
+# false: SCRIPT gradient stops at the LLM side (proj and up); only the CTC loss trains the encoder
+SCRIPT_GRAD_TO_ENCODER="${SCRIPT_GRAD_TO_ENCODER:-false}"
 VAL_CHECK_INTERVAL="${VAL_CHECK_INTERVAL:-2000}"
 CREATE_WANDB="${CREATE_WANDB:-true}"
 
@@ -99,7 +101,9 @@ fi
 # an auto.sh resubmission then initialises from the same weights, not from a moved target.
 # INIT_CKPT=none trains from scratch. Hydra cannot parse "=" in a value, hence the clean-named symlink.
 P1_CKPT_DIR=${MYDIR}/results/SpeechlmScript2/dfw_joint_ctc_phase1_pnc_q06/dfw_joint_ctc_phase1_pnc_q06/checkpoints
-INIT_CKPT="${INIT_CKPT-latest}"
+# Same step-19958 phase-1 weights as dfw_joint_ctc_script_from_p1_q06_n2, so the two joint arms differ ONLY in
+# whether SCRIPT gradient reaches the encoder. Use INIT_CKPT=latest for the newest phase-1 last.ckpt.
+INIT_CKPT="${INIT_CKPT-${MYDIR}/results/SpeechlmScript2/ckpt_backup/dfw_joint_ctc_script_from_p1_q06_n2_init.ckpt}"
 INIT_ARG=""
 if [[ "${INIT_CKPT}" == "none" || -z "${INIT_CKPT}" ]]; then
     echo "==> NO warm start: training from scratch"
@@ -177,6 +181,7 @@ echo "*******STARTING********" \
     ${INIT_ARG} \
     model.ctc.tokenizer_model=${CTC_TOKENIZER} \
     ++model.ctc.loss_weight=${CTC_LOSS_WEIGHT} \
+    ++model.ctc.script_grad_to_encoder=${SCRIPT_GRAD_TO_ENCODER} \
     model.optimizer.lr=${LR} \
     model.lr_scheduler.warmup_steps=${WARMUP_STEPS} \
     model.chunk_size="${CHUNK_SIZES}" \

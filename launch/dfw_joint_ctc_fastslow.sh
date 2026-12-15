@@ -48,6 +48,8 @@ EXP_NAME="${EXP_NAME:-dfw_joint_ctc_fastslow_q06}"
 MAX_STEPS="${MAX_STEPS:-500000}"
 LR="${LR:-1e-4}"
 WARMUP_STEPS="${WARMUP_STEPS:-10000}"
+# false: SCRIPT gradient stops at the LLM side (proj and up); only the CTC loss trains the encoder
+SCRIPT_GRAD_TO_ENCODER="${SCRIPT_GRAD_TO_ENCODER:-false}"
 VAL_CHECK_INTERVAL="${VAL_CHECK_INTERVAL:-2000}"
 CREATE_WANDB="${CREATE_WANDB:-true}"
 
@@ -145,6 +147,7 @@ echo "*******STARTING********" \
     model.pretrained_asr=${PRETRAINED_ASR} \
     model.ctc.tokenizer_model=${CTC_TOKENIZER} \
     ++model.ctc.loss_weight=${CTC_LOSS_WEIGHT} \
+    ++model.ctc.script_grad_to_encoder=${SCRIPT_GRAD_TO_ENCODER} \
     model.optimizer.lr=${LR} \
     model.lr_scheduler.warmup_steps=${WARMUP_STEPS} \
     model.chunk_size="${CHUNK_SIZES}" \
