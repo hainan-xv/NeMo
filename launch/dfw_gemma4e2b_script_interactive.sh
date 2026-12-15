@@ -41,7 +41,7 @@ WANDB_ENTITY_NAME="${WANDB_ENTITY_NAME:-hainanx}"   # per user: runs stay under 
 
 CONFIG_PATH=/code/examples/speechlm2/conf
 CONFIG_NAME="${CONFIG_NAME:-streaming_stt_granary2_full_joint_ctc_script_fastslow}"
-EXP_NAME="${EXP_NAME:-dfw_gemma4e2b_script_n2}"
+EXP_NAME="${EXP_NAME:-dfw_gemma4e2b_pure_script_n2}"
 
 MAX_STEPS="${MAX_STEPS:-500000}"
 LR="${LR:-5e-5}"
