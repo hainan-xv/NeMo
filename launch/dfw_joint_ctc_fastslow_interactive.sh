@@ -43,11 +43,11 @@ PROJECT_NAME="${PROJECT_NAME:-SpeechlmScript2}"
 
 CONFIG_PATH=/code/examples/speechlm2/conf
 CONFIG_NAME="${CONFIG_NAME:-streaming_stt_granary2_full_joint_ctc_script_fastslow}"
-EXP_NAME="${EXP_NAME:-dfw_joint_ctc_fastslow_q06_n2}"   # distinct from the 4-node arm: same dir would resume/overwrite it
+EXP_NAME="${EXP_NAME:-dfw_joint_ctc_script_from_p1_q06_n2}"   # distinct from the 4-node arm: same dir would resume/overwrite it
 
 MAX_STEPS="${MAX_STEPS:-500000}"
 LR="${LR:-1e-4}"
-WARMUP_STEPS="${WARMUP_STEPS:-10000}"
+WARMUP_STEPS="${WARMUP_STEPS:-2000}"
 VAL_CHECK_INTERVAL="${VAL_CHECK_INTERVAL:-2000}"
 CREATE_WANDB="${CREATE_WANDB:-true}"
 
@@ -91,6 +91,37 @@ ACTUAL_NODES="${SLURM_JOB_NUM_NODES:-$DESIGN_NODES}"
 if [[ "${SKIP_NODE_SUFFIX:-0}" != "1" && "$ACTUAL_NODES" -ne "$DESIGN_NODES" ]]; then
     EXP_NAME="${EXP_NAME}_n${ACTUAL_NODES}"
     echo "==> Allocation is ${ACTUAL_NODES} node(s), not the designed ${DESIGN_NODES}; EXP_NAME -> ${EXP_NAME}"
+fi
+
+# Warm start (weights only, optimizer/schedule fresh) from a phase-1 CTC-only run. The default is
+# the 4-node phase-1 arm's LATEST last.ckpt. That file keeps being overwritten while the arm runs,
+# so it is snapshotted ONCE (cp -n) under ckpt_backup/ and the snapshot is what init_from_ckpt reads:
+# an auto.sh resubmission then initialises from the same weights, not from a moved target.
+# INIT_CKPT=none trains from scratch. Hydra cannot parse "=" in a value, hence the clean-named symlink.
+P1_CKPT_DIR=${MYDIR}/results/SpeechlmScript2/dfw_joint_ctc_phase1_pnc_q06/dfw_joint_ctc_phase1_pnc_q06/checkpoints
+INIT_CKPT="${INIT_CKPT-latest}"
+INIT_ARG=""
+if [[ "${INIT_CKPT}" == "none" || -z "${INIT_CKPT}" ]]; then
+    echo "==> NO warm start: training from scratch"
+else
+    SNAP=${MYDIR}/results/SpeechlmScript2/ckpt_backup/${EXP_NAME}_init.ckpt
+    if [[ ! -e "$SNAP" ]]; then
+        if [[ "${INIT_CKPT}" == "latest" ]]; then
+            INIT_CKPT="$(ls -t "${P1_CKPT_DIR}"/*-last.ckpt 2>/dev/null | head -1)"
+        fi
+        if [[ -z "${INIT_CKPT}" || ! -e "${INIT_CKPT}" ]]; then
+            echo "ERROR: warm-start checkpoint not found (${INIT_CKPT:-no *-last.ckpt in ${P1_CKPT_DIR}})" >&2
+            exit 1
+        fi
+        mkdir -p "$(dirname "$SNAP")"
+        cp -n "$INIT_CKPT" "$SNAP.tmp" && mv "$SNAP.tmp" "$SNAP"
+        echo "==> snapshotted ${INIT_CKPT} -> ${SNAP}"
+    fi
+    INIT_LINK=${MYDIR}/init_ckpts/${EXP_NAME}_init.ckpt
+    mkdir -p "$(dirname "$INIT_LINK")"
+    ln -sfn "$SNAP" "$INIT_LINK"
+    echo "==> warm start: ${INIT_LINK} -> ${SNAP}"
+    INIT_ARG="++init_from_ckpt=${INIT_LINK}"
 fi
 
 RESULTS_DIR=${MYDIR}/results/${PROJECT_NAME}/${EXP_NAME}
@@ -143,6 +174,7 @@ echo "*******STARTING********" \
     --config-name=${CONFIG_NAME} \
     model.pretrained_llm=${PRETRAINED_LLM} \
     model.pretrained_asr=${PRETRAINED_ASR} \
+    ${INIT_ARG} \
     model.ctc.tokenizer_model=${CTC_TOKENIZER} \
     ++model.ctc.loss_weight=${CTC_LOSS_WEIGHT} \
     model.optimizer.lr=${LR} \
