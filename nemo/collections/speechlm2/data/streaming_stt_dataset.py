@@ -673,6 +673,15 @@ def apply_chat_template_ids(hf_tok, messages: List[dict], **kwargs) -> list[int]
     Returns:
         The conversation's token IDs as a flat ``list[int]``.
     """
+    if hasattr(hf_tok, "chat_template") and hf_tok.chat_template is None:
+        # Base (non-instruct) Gemma 4 checkpoints ship no chat template. Render the Gemma 4 turn format by hand:
+        # <bos><|turn>{role}\n{content}<turn|>\n per message. Only system-style prefixes are needed in compact mode.
+        if "<|turn>" not in hf_tok.get_vocab():
+            raise ValueError("tokenizer has no chat_template and is not a Gemma 4 tokenizer; cannot render messages")
+        text = "".join(f"<|turn>{m['role']}\n{m['content']}<turn|>\n" for m in messages)
+        ids = hf_tok.encode(text, add_special_tokens=False)
+        bos = getattr(hf_tok, "bos_token_id", None)
+        return ([bos] if bos is not None else []) + list(ids)
     out = hf_tok.apply_chat_template(messages, tokenize=True, **kwargs)
     if hasattr(out, "keys"):  # BatchEncoding / dict — transformers >= 5
         out = out["input_ids"]
