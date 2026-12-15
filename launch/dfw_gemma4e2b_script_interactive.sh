@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH -A nemotron_speechprod_asr
-#SBATCH -J nemotron_speechprod_asr:gemma4e2b-branch-dfw-i2
+#SBATCH -J nemotron_speechprod_asr:gemma4e2b-script-dfw-i2
 #SBATCH -p interactive
 #SBATCH -N 2
 #SBATCH --gpus-per-node=8
@@ -36,7 +36,8 @@ MYDIR=${LUSTRE}/hainanx
 
 CONTAINER="${CONTAINER:-${HEH}/containers/nemo-26.02-streaming-speechlm.sqsh}"
 CODE_DIR="${CODE_DIR:-${MYDIR}/NeMo_SCRIPT_cc}"
-PROJECT_NAME="${PROJECT_NAME:-SpeechlmScript2}"
+PROJECT_NAME="${PROJECT_NAME:-SpeechlmGemma}"
+WANDB_ENTITY_NAME="${WANDB_ENTITY_NAME:-nvidia}"   # corporate team; the key defaults to the personal entity
 
 CONFIG_PATH=/code/examples/speechlm2/conf
 CONFIG_NAME="${CONFIG_NAME:-streaming_stt_granary2_full_joint_ctc_script_fastslow}"
@@ -119,7 +120,7 @@ read -r -d '' cmd <<EOF
 echo "*******STARTING********" \
 && nvidia-smi \
 && echo "*** RECIPE: ${CONFIG_NAME} (DFW, pure SCRIPT, Gemma 4 E2B | chunks ${CHUNK_SIZES} | enc [70,1] | delay=${DELAY}) ***" \
-&& export WANDB_API_KEY=${WANDB} \
+&& export WANDB_API_KEY=${WANDB} WANDB_ENTITY=${WANDB_ENTITY_NAME} \
 && export HF_HOME="/hfcache/" \
 && export HF_TOKEN=${HF_TOKEN} \
 && export HF_HUB_OFFLINE=1 \
@@ -185,7 +186,8 @@ echo "*******STARTING********" \
     ++exp_manager.max_time_per_run=00:03:55:00 \
     ++exp_manager.name=${EXP_NAME} \
     ++exp_manager.wandb_logger_kwargs.name=${EXP_NAME} \
-    ++exp_manager.wandb_logger_kwargs.project=${PROJECT_NAME}
+    ++exp_manager.wandb_logger_kwargs.project=${PROJECT_NAME} \
+    ++exp_manager.wandb_logger_kwargs.entity=${WANDB_ENTITY_NAME}
 EOF
 
 srun -o "$OUTFILE" -e "$ERRFILE" --container-image="$CONTAINER" $MOUNTS bash -c "${cmd}"
