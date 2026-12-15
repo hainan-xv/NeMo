@@ -896,10 +896,7 @@ def test_collated_batch_carries_per_segment_lengths():
     A missing field here parses and passes every builder test, then fails at
     runtime on the grid -- which is exactly how it nearly shipped.
     """
-    from nemo.collections.speechlm2.parts.script import (
-        build_packed_banded_example,
-        collate_packed_banded_examples,
-    )
+    from nemo.collections.speechlm2.parts.script import build_packed_banded_example, collate_packed_banded_examples
 
     exs = [
         build_packed_banded_example(
@@ -1041,6 +1038,70 @@ def test_band_unit_chunk_sides_are_one_directional():
     earlier = band_candidate_cuts(al, al, 6, 1, "earlier", band_unit="chunk")
     assert max(later[1]) == 2 and min(later[1]) == 0  # may only give tokens back
     assert min(earlier[1]) == 2 and max(earlier[1]) == 4  # may only take tokens forward
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("side", ["both", "later", "earlier"])
+@pytest.mark.parametrize("band", [0, 1, 2])
+def test_chunk_band_loss_and_gradient_match_explicit_token_assignments(side, band):
+    """Compare the actual packer + DP against the per-token movement rule.
+
+    Enumerate assignments independently of candidate cuts, including silent
+    chunks and all-empty transcripts. Compare gradients, not only path counts.
+    """
+    from nemo.collections.speechlm2.parts.script import ChunkSpec, build_packed_banded_example
+
+    for original in ((1, 1, 3), (0, 2, 2), (3,), ()):
+        T, U = 5, len(original)
+        chunks = [
+            ChunkSpec(audio_len=1, target_ids=[10 + i for i, c in enumerate(original) if c == t]) for t in range(T)
+        ]
+        ex = build_packed_banded_example(
+            instruction_ids=[1],
+            chunks=chunks,
+            word_starts=[0, U],  # deliberately allow intra-word cuts in chunk mode
+            band_words=band,
+            band_side=side,
+            band_unit="chunk",
+            vision_start_id=2,
+            vision_end_id=3,
+            eot_id=4,
+        )
+        generator = torch.Generator().manual_seed(43)
+        values = torch.randn(ex.span_valid.shape, generator=generator, dtype=torch.float64)
+        scores = values.clone().requires_grad_()
+        masked = torch.where(ex.span_valid, scores, scores.new_full((), NEG_INF))
+        actual = banded_forward(
+            masked.unsqueeze(0),
+            ex.cut.unsqueeze(0),
+            ex.cut_valid.unsqueeze(0),
+            torch.tensor([T]),
+            torch.tensor([U]),
+        )[0]
+        paths = []
+        for assignment in itertools.combinations_with_replacement(range(T), U):
+            moves = [t - c for t, c in zip(assignment, original)]
+            if not all(
+                abs(d) <= band if side == "both" else 0 <= d <= band if side == "later" else -band <= d <= 0
+                for d in moves
+            ):
+                continue
+            u = 0
+            score = scores.new_zeros(())
+            for t in range(T):
+                k = assignment.count(t)
+                candidates = ((ex.cut[t] == u) & ex.cut_valid[t]).nonzero(as_tuple=True)[0]
+                assert candidates.numel() == 1, (original, assignment, t, u)
+                j = int(candidates[0])
+                assert ex.span_valid[t, j, k]
+                score = score + scores[t, j, k]
+                u += k
+            paths.append(score)
+        expected = -torch.logsumexp(torch.stack(paths), 0)
+        torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
+        got_grad = torch.autograd.grad(actual, scores, retain_graph=True)[0]
+        want_grad = torch.autograd.grad(expected, scores)[0]
+        torch.testing.assert_close(got_grad, want_grad, rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.unit

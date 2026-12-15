@@ -31,6 +31,7 @@ from omegaconf import DictConfig, OmegaConf, open_dict
 from nemo.collections.speechlm2 import DataModule, ScriptSTTDataset, ScriptSTTModel
 from nemo.collections.speechlm2.data.script_dataset import DualVocabScriptSTTDataset
 from nemo.collections.speechlm2.models.joint_chat_script_model import JointChatScriptModel
+from nemo.collections.speechlm2.models.joint_ctc_script_model import JointCTCScriptModel
 from nemo.collections.speechlm2.models.twostream_model import TwoStreamSTTModel
 from nemo.collections.speechlm2.parts.dual_vocab import split_dataset_cfg
 from nemo.core.config import hydra_runner
@@ -329,6 +330,11 @@ def train(cfg):
         # per-batch chunk draw drives the latency of both.
         if cfg.model.get("chat", None) is not None:
             _cls = JointChatScriptModel
+        # JOINT CTC+SCRIPT opt-in. A `model.ctc` block mounts a linear CTC head over a
+        # small SentencePiece vocabulary on the SAME (stacked) encoder frames; no
+        # alignments are involved.
+        elif cfg.model.get("ctc", None) is not None:
+            _cls = JointCTCScriptModel
         elif bool(cfg.model.get("two_stream", False)):
             _cls = TwoStreamSTTModel
         else:
