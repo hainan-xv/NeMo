@@ -37,7 +37,7 @@ MYDIR=${LUSTRE}/hainanx
 CONTAINER="${CONTAINER:-${HEH}/containers/nemo-26.02-streaming-speechlm.sqsh}"
 CODE_DIR="${CODE_DIR:-${MYDIR}/NeMo_SCRIPT_cc}"
 PROJECT_NAME="${PROJECT_NAME:-SpeechlmGemma}"
-WANDB_ENTITY_NAME="${WANDB_ENTITY_NAME:-nvidia}"   # corporate team; the key defaults to the personal entity
+WANDB_ENTITY_NAME="${WANDB_ENTITY_NAME:-hainanx}"   # per user: runs stay under the hainanx entity (corporate token)
 
 CONFIG_PATH=/code/examples/speechlm2/conf
 CONFIG_NAME="${CONFIG_NAME:-streaming_stt_granary2_full_joint_ctc_script_fastslow}"
