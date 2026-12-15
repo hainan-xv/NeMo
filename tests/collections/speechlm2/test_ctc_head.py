@@ -155,7 +155,9 @@ def _model(sp, d=8):
     m._cap_enc = m._cap_enc_len = None
     m.script_grad_to_encoder = True
     m.script_stack = None
+    m.ctc_branch = None
     m._skip_script_stack = False
+    m._enc_total_layers, m._ctc_branch_layers, m._script_stack_layers = 0, 0, 0
     return m
 
 
@@ -414,3 +416,59 @@ def test_skip_flag_returns_the_unstacked_frames(sp):
     frames = torch.randn(1, d, 14)
     out, _ = adapter(frames, torch.tensor([14]))
     assert torch.equal(out, frames)
+
+
+import copy  # noqa: E402
+
+
+def test_trunk_plus_branch_reproduces_the_original_encoder_exactly():
+    """Splitting the encoder at layer N-k and running the tail as a branch must change NOTHING for CTC."""
+    enc = _tiny_encoder(4)
+    x = torch.randn(2, 16, 80)
+    ln = torch.tensor([80, 80])
+    with torch.no_grad():
+        full, full_len = enc(audio_signal=x, length=ln)
+        trunk = copy.deepcopy(enc)
+        trunk.layers = nn.ModuleList(list(trunk.layers)[:2])
+        trunk.layer_drop_probs = trunk.layer_drop_probs[:2]
+        h, h_len = trunk(audio_signal=x, length=ln)
+        branch = ScriptConformerStack(enc, n_layers=2, att_context_size=[70, 1]).eval()
+        out, out_len = branch(h, h_len)
+    assert torch.allclose(full, out, atol=1e-4), (full - out).abs().max()
+    assert torch.equal(full_len, out_len)
+
+
+def test_extra_init_keys_routes_the_old_tail_into_both_branches():
+    obj = JointCTCScriptModel.__new__(JointCTCScriptModel)
+    obj._enc_total_layers, obj._ctc_branch_layers, obj._script_stack_layers = 6, 2, 3
+    src = {f"perception.encoder.layers.{i}.w": torch.tensor(float(i)) for i in range(6)}
+    src["perception.encoder.pos_enc.pe"] = torch.zeros(1)
+    src["llm.x"] = torch.zeros(1)
+    got = obj.extra_init_keys(src)
+    assert got["ctc_branch.enc.layers.0.w"] == 4 and got["ctc_branch.enc.layers.1.w"] == 5
+    assert [float(got[f"script_stack.enc.layers.{j}.w"]) for j in range(3)] == [3.0, 4.0, 5.0]
+    assert len(got) == 5  # nothing for the trunk, pos_enc or the LLM
+
+
+def test_shared_trunk_gets_both_gradients_when_script_is_not_detached(sp):
+    torch.manual_seed(0)
+    d = 32
+    m = _model(sp, d)
+    m.ctc_branch = ScriptConformerStack(_tiny_encoder(2, d), n_layers=1, att_context_size=[70, 1])
+    m.script_stack = ScriptConformerStack(_tiny_encoder(2, d), n_layers=1, att_context_size=[70, 13])
+    m.script_grad_to_encoder = True
+    trunk = nn.Linear(d, d)
+    adapter, proj = _Adapter(), nn.Linear(d, 3)
+    adapter.register_forward_hook(m._capture_frames)
+    frames = trunk(torch.randn(2, 28, d)).transpose(1, 2)
+    out, _ = adapter(frames, torch.tensor([28, 28]))
+
+    proj(out.transpose(1, 2)).pow(2).mean().backward(retain_graph=True)
+    script_only = trunk.weight.grad.clone()
+    assert script_only.abs().sum() > 0  # SCRIPT trains the trunk...
+    assert any(p.grad is not None for p in m.script_stack.parameters())
+    assert all(p.grad is None for p in m.ctc_branch.parameters())  # ...but never the CTC branch
+    trunk.weight.grad = None
+    m._ctc_logits(m._cap_enc).pow(2).mean().backward()
+    assert trunk.weight.grad is not None and trunk.weight.grad.abs().sum() > 0  # CTC trains the trunk too
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in m.ctc_branch.parameters())

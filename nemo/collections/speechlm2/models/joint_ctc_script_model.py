@@ -111,25 +111,55 @@ class JointCTCScriptModel(ScriptSTTModel):
         # LLM side only. Without this, a fresh LLM's large early SCRIPT gradients drag the shared
         # encoder away from what the CTC head was fit to.
         self.script_grad_to_encoder = bool(ctc_cfg.get("script_grad_to_encoder", True))
-        # Optional extra Conformer layers for the SCRIPT branch ONLY (wider look-ahead than the CTC encoder).
-        # They read the DETACHED frames, so they train on SCRIPT loss alone and the layers below keep
-        # training on CTC alone. Built here, from the encoder as constructed (pretrained weights).
+        # Two optional per-head Conformer branches on top of the shared encoder trunk:
+        #   ctc.branch_layers = k   the encoder's LAST k layers become the CTC branch (same [left, enc_chunk-1]
+        #                           window the encoder always used); the trunk below is shared and trained by
+        #                           BOTH losses. Because the branch IS the old tail, trunk -> branch reproduces the
+        #                           original encoder exactly and a phase-1 CTC head still fits it.
+        #   ctc.script_stack.layers extra layers for the SCRIPT branch, wider look-ahead (e.g. [70, 13]),
+        #                           starting as a copy of the same tail. Trained by SCRIPT loss; with
+        #                           script_grad_to_encoder=False its input is detached (SCRIPT-only), with True the
+        #                           gradient continues into the trunk.
+        # Both are built from the encoder AS CONSTRUCTED (pretrained weights); a warm start then overwrites them
+        # through extra_init_keys().
         stack_cfg = ctc_cfg.get("script_stack", None)
+        branch_k = int(ctc_cfg.get("branch_layers", 0) or 0)
         self.script_stack = None
+        self.ctc_branch = None
         self._skip_script_stack = False
+        self._enc_total_layers = len(self.perception.encoder.layers)
+        self._ctc_branch_layers = 0
+        self._script_stack_layers = 0
         if self._script_enabled and stack_cfg is not None and int(stack_cfg.get("layers", 0) or 0) > 0:
+            self._script_stack_layers = int(stack_cfg.get("layers", 4))
             self.script_stack = ScriptConformerStack(
                 self.perception.encoder,
-                n_layers=int(stack_cfg.get("layers", 4)),
+                n_layers=self._script_stack_layers,
                 att_context_size=list(stack_cfg.get("att_context_size", [70, 13])),
             )
-            # The stack's input must be detached or the "CTC alone trains the encoder" claim is false.
-            self.script_grad_to_encoder = False
             logging.info(
-                "script_stack: %d extra Conformer layers, att_context_size=%s, %.1fM params (SCRIPT loss only)",
-                int(stack_cfg.get("layers", 4)),
+                "script_stack: %d extra Conformer layers, att_context_size=%s, %.1fM params, SCRIPT grad into trunk=%s",
+                self._script_stack_layers,
                 list(stack_cfg.get("att_context_size", [70, 13])),
                 sum(p.numel() for p in self.script_stack.parameters()) / 1e6,
+                self.script_grad_to_encoder,
+            )
+        if branch_k > 0:
+            enc_chunk = getattr(self.core_cfg, "encoder_chunk_size", None)
+            if not enc_chunk or int(enc_chunk) <= 0 or self.core_cfg.att_context_size is None:
+                raise ValueError("ctc.branch_layers needs model.encoder_chunk_size and model.att_context_size")
+            ctx = [int(self.core_cfg.att_context_size[0]), int(enc_chunk) - 1]
+            self.ctc_branch = ScriptConformerStack(self.perception.encoder, n_layers=branch_k, att_context_size=ctx)
+            self._ctc_branch_layers = branch_k
+            enc = self.perception.encoder
+            keep = self._enc_total_layers - branch_k
+            enc.layers = nn.ModuleList(list(enc.layers)[:keep])
+            enc.layer_drop_probs = list(enc.layer_drop_probs)[:keep]
+            logging.info(
+                "ctc_branch: encoder trunk = first %d layers (shared); last %d layers -> CTC branch, att_context_size=%s",
+                keep,
+                branch_k,
+                ctx,
             )
         self._cap_enc: Optional[torch.Tensor] = None
         self._cap_enc_len: Optional[torch.Tensor] = None
@@ -147,20 +177,51 @@ class JointCTCScriptModel(ScriptSTTModel):
     # ------------------------------------------------------------------
 
     def _capture_frames(self, _module, _args, output):
-        """Stash the adapter's ``(B, D, T)`` output and its lengths.
+        """Split the adapter's ``(B, D, T)`` output between the two heads.
 
-        The stash keeps its autograd graph (the CTC loss trains the encoder through it). When
-        ``script_grad_to_encoder`` is False the value RETURNED to the rest of perception is a detached
-        view, so SCRIPT's gradient stops there.
+        * CTC stash: the trunk frames, through the CTC branch when there is one. It keeps its graph.
+        * What perception goes on to hand the LLM: the trunk frames, through the SCRIPT stack when there is
+          one, and DETACHED when ``script_grad_to_encoder`` is False (SCRIPT gradient then stops there).
         """
-        if isinstance(output, (tuple, list)) and len(output) >= 2:
-            self._cap_enc, self._cap_enc_len = output[0], output[1]
-            if self.script_stack is not None and not self._skip_script_stack:
-                # Frames for the LLM side go through the extra layers; the CTC stash above is untouched.
-                frames, lengths = self.script_stack(output[0].detach(), output[1])
-                return (frames, lengths, *output[2:])
-            if not self.script_grad_to_encoder:
-                return (output[0].detach(), *output[1:])
+        if not (isinstance(output, (tuple, list)) and len(output) >= 2):
+            return None
+        frames, lengths = output[0], output[1]
+        if self.ctc_branch is not None:
+            cap, _ = self.ctc_branch(frames, lengths)
+        else:
+            cap = frames
+        self._cap_enc, self._cap_enc_len = cap, lengths
+        src = frames if self.script_grad_to_encoder else frames.detach()
+        if self.script_stack is not None and not self._skip_script_stack:
+            out, lengths_out = self.script_stack(src, lengths)
+            return (out, lengths_out, *output[2:])
+        if self.ctc_branch is not None and not self._skip_script_stack:
+            # perception's own consumer must see TRUNK frames' successor; without a SCRIPT stack that is the
+            # CTC branch output, as it was when the encoder was one block.
+            return (cap if self.script_grad_to_encoder else cap.detach(), lengths, *output[2:])
+        if not self.script_grad_to_encoder:
+            return (frames.detach(), *output[1:])
+        return None
+
+    def extra_init_keys(self, src: dict) -> dict:
+        """Warm-start helper for script_train._init_from_ckpt.
+
+        A phase-1 checkpoint stores the encoder as ONE stack, ``perception.encoder.layers.{0..N-1}``. After the
+        split, layers ``N-k..N-1`` live in the branches, so copy those weights across by index. Without this the
+        branches would start from the ORIGINAL pretrained tail instead of the fine-tuned one the CTC head was fit
+        to.
+        """
+        n, out = self._enc_total_layers, {}
+        prefix = "perception.encoder.layers."
+        for key, val in src.items():
+            if not key.startswith(prefix):
+                continue
+            idx_s, rest = key[len(prefix) :].split(".", 1)
+            i = int(idx_s)
+            for count, name in ((self._ctc_branch_layers, "ctc_branch"), (self._script_stack_layers, "script_stack")):
+                if count and i >= n - count:
+                    out[f"{name}.enc.layers.{i - (n - count)}.{rest}"] = val
+        return out
 
     def _ctc_logits(self, enc: torch.Tensor) -> torch.Tensor:
         """``(B, D, T)`` frames -> ``(B, T, V+1)`` logits."""

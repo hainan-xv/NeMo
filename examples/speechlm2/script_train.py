@@ -189,6 +189,9 @@ def _init_from_ckpt(model, path: str) -> None:
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
     src = ckpt.get("state_dict", ckpt)
     tgt = model.state_dict()
+    extra = getattr(model, "extra_init_keys", None)
+    if extra is not None:
+        src = {**src, **extra(src)}
 
     loaded, skipped, missing = {}, [], []
     for k, v in src.items():
