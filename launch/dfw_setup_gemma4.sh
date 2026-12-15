@@ -31,7 +31,7 @@ from transformers import Gemma4ForCausalLM, AutoConfig
 print('Gemma4ForCausalLM import OK')
 \"
        echo '=== downloading weights ==='
-       PYTHONPATH=${OVERLAY} python -c \"
+       HF_HUB_DISABLE_XET=1 PYTHONPATH=${OVERLAY} python -c \"
 from huggingface_hub import snapshot_download
 p = snapshot_download('google/gemma-4-E2B', local_dir='${DEST}',
       allow_patterns=['*.json','*.safetensors','*.jinja','*.model','tokenizer*'], max_workers=8)
