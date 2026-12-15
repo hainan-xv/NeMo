@@ -49,7 +49,7 @@ PROJECT_NAME="${PROJECT_NAME:-SpeechlmScript2}"
 
 CONFIG_PATH=/code/examples/speechlm2/conf
 CONFIG_NAME="${CONFIG_NAME:-streaming_stt_granary2_full_joint_ctc_script_fastslow}"
-EXP_NAME="${EXP_NAME:-dfw_joint_ctc_phase1_q06_n2}"   # distinct from the 4-node arm: same dir would resume/overwrite it
+EXP_NAME="${EXP_NAME:-dfw_joint_ctc_phase1_pnc_q06_n2}"   # distinct from the 4-node arm: same dir would resume/overwrite it
 
 MAX_STEPS="${MAX_STEPS:-50000}"
 LR="${LR:-1e-4}"
