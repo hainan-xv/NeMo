@@ -15,8 +15,7 @@
 import pytest
 import torch
 
-from nemo.collections.speechlm2.parts.ctc_head import ctc_greedy_decode, ctc_normalize, ctc_token_loss
-from nemo.collections.speechlm2.parts.script_prompt import apply_text_style
+from nemo.collections.speechlm2.parts.ctc_head import ctc_greedy_decode, ctc_token_loss
 
 V = 5  # real pieces 0..4; blank = 5
 BLANK = V
@@ -29,15 +28,6 @@ def _peaked(path, vocab=V):
     for i, tok in enumerate(path):
         x[0, i, tok] = 10.0
     return x
-
-
-def test_normalize_is_the_script_no_case_no_punct_style():
-    s = "Hello, World! It's 3.5 o'clock."
-    assert ctc_normalize(s) == apply_text_style(s, False, False)
-    assert ctc_normalize(s) == ctc_normalize(ctc_normalize(s))  # idempotent
-    assert ctc_normalize(s) == ctc_normalize(s).lower()
-    assert "," not in ctc_normalize(s) and "!" not in ctc_normalize(s)
-    assert "it's" in ctc_normalize(s) and "3.5" in ctc_normalize(s)  # intra-word marks survive
 
 
 def test_greedy_collapses_repeats_and_drops_blank():
@@ -125,7 +115,9 @@ from nemo.collections.speechlm2.models.joint_ctc_script_model import JointCTCScr
 def sp(tmp_path_factory):
     d = tmp_path_factory.mktemp("spm")
     corpus = d / "c.txt"
-    corpus.write_text("\n".join(["hello world it's three point five", "the quick brown fox jumps over the lazy dog"] * 50))
+    corpus.write_text(
+        "\n".join(["Hello, World! It's three point five.", "The quick brown fox jumps over the lazy dog."] * 50)
+    )
     spm.SentencePieceTrainer.train(
         input=str(corpus), model_prefix=str(d / "t"), vocab_size=40, model_type="bpe", character_coverage=1.0
     )
@@ -148,12 +140,14 @@ def _cuts(*texts):
     return [SimpleNamespace(supervisions=[SimpleNamespace(text=t)]) for t in texts]
 
 
-def test_targets_are_normalized_and_in_vocab(sp):
+def test_targets_are_the_raw_cased_punctuated_transcript(sp):
     m = _model(sp)
-    tgt = m._ctc_targets(SimpleNamespace(cuts=_cuts("Hello, World!", "The Quick Brown Fox.")))
-    assert tgt[0] == sp.encode("hello world")
+    raw = ["Hello, World!", "The quick brown fox."]
+    tgt = m._ctc_targets(SimpleNamespace(cuts=_cuts(*raw)))
+    assert tgt[0] == sp.encode(raw[0]) and tgt[1] == sp.encode(raw[1])  # no normalization in between
+    assert sp.decode(tgt[0]) == raw[0]  # case and punctuation survive
     assert all(0 <= i < m.ctc_vocab_size for t in tgt for i in t)
-    assert sp.unk_id() not in tgt[0]  # normalization produced characters the vocabulary has seen
+    assert sp.unk_id() not in tgt[0]
 
 
 def test_targets_require_cuts(sp):
@@ -177,7 +171,7 @@ def test_loss_trains_the_head_and_reports_infeasible(sp):
     m = _model(sp)
     enc = torch.randn(2, 8, 30, requires_grad=True)
     m._cap_enc, m._cap_enc_len = enc, torch.tensor([30, 2])  # second utterance has too few frames
-    loss = m._ctc_loss(SimpleNamespace(cuts=_cuts("the quick brown fox", "the lazy dog jumps over")))
+    loss = m._ctc_loss(SimpleNamespace(cuts=_cuts("The quick brown fox.", "The lazy dog jumps over.")))
     loss.backward()
     assert torch.isfinite(loss) and m._ctc_infeasible_frac == 0.5
     assert m.ctc_head.weight.grad is not None and enc.grad is not None
@@ -185,7 +179,7 @@ def test_loss_trains_the_head_and_reports_infeasible(sp):
 
 def test_decode_round_trips_through_the_tokenizer(sp):
     m = _model(sp)
-    ids = sp.encode("hello world")
+    ids = sp.encode("Hello, World!")
     path = []
     for i in ids:
         path += [i, m.ctc_blank]  # blank between tokens so repeats survive
@@ -197,7 +191,7 @@ def test_decode_round_trips_through_the_tokenizer(sp):
     enc = torch.zeros(1, m.ctc_vocab_size + 1, t)
     for j, tok in enumerate(path):
         enc[0, tok, j] = 1.0
-    assert m._ctc_decode(enc, torch.tensor([t])) == ["hello world"]
+    assert m._ctc_decode(enc, torch.tensor([t])) == ["Hello, World!"]
 
 
 def _ctc_only_model(sp):

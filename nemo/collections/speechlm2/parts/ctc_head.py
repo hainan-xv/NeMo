@@ -17,30 +17,15 @@
 Kept free of model state so each piece can be tested on CPU with synthetic
 tensors: the model class only wires them to the encoder frames.
 
-The CTC head predicts lowercase, unpunctuated text over a small SentencePiece
-vocabulary (the "fast" path); the SCRIPT head keeps its cased, punctuated LLM
-targets (the "slow" path). :func:`ctc_normalize` is the single definition of the
-CTC target text, used for BOTH the tokenizer corpus and the training targets --
-a mismatch between those two would put characters in the targets that the
-vocabulary never saw.
+The CTC head predicts the SAME cased, punctuated transcript as the SCRIPT head,
+over a small SentencePiece vocabulary (the CHAT 1k, trained on that transcript
+corpus). No text normalization sits between the transcript and the CTC targets.
 """
 
 from typing import List, Sequence, Tuple
 
 import torch
 import torch.nn.functional as F
-
-from nemo.collections.speechlm2.parts.script_prompt import apply_text_style
-
-
-def ctc_normalize(text: str) -> str:
-    """Lowercase, sentence punctuation stripped, intra-word marks kept.
-
-    Delegates to :func:`apply_text_style` so the CTC target is exactly what the
-    SCRIPT head is asked for when its prompt says "no capitalization, no
-    punctuation". Two definitions of "normalized" would drift.
-    """
-    return apply_text_style(text, False, False)
 
 
 def ctc_token_loss(

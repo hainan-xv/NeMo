@@ -20,7 +20,7 @@ same frames feed two heads::
 
     frames --+--> projector -> Qwen3 LLM with SCRIPT   (slow; cased + punctuated)
              |
-             +--> Linear -> CTC over a small SentencePiece (fast; lowercase, no punct.)
+             +--> Linear -> CTC over a small SentencePiece (fast; cased + punctuated)
 
     L = L_script + ctc_loss_weight * L_ctc
 
@@ -42,7 +42,7 @@ from torch import nn
 
 from nemo.collections.speechlm2.data.script_dataset import ScriptBatch, ScriptSTTDataset
 from nemo.collections.speechlm2.models.script_model import ScriptSTTModel
-from nemo.collections.speechlm2.parts.ctc_head import ctc_greedy_decode, ctc_normalize, ctc_token_loss
+from nemo.collections.speechlm2.parts.ctc_head import ctc_greedy_decode, ctc_token_loss
 from nemo.collections.speechlm2.parts.metrics.wer import WER
 from nemo.collections.speechlm2.parts.optim_setup import is_frozen
 from nemo.collections.speechlm2.parts.script_prompt import apply_text_style
@@ -136,7 +136,7 @@ class JointCTCScriptModel(ScriptSTTModel):
     def _ctc_targets(self, batch: ScriptBatch) -> List[List[int]]:
         if batch.cuts is None:
             raise ValueError("batch.cuts is required: the CTC head reads the reference transcript from them.")
-        return [self._ctc_sp.encode(ctc_normalize(self._cut_text(c))) for c in batch.cuts]
+        return [self._ctc_sp.encode(self._cut_text(c)) for c in batch.cuts]
 
     def _ctc_loss(self, batch: ScriptBatch) -> torch.Tensor:
         enc, enc_len = self._cap_enc, self._cap_enc_len

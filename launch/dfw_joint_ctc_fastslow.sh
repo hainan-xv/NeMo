@@ -16,12 +16,12 @@
 # ============================================================================
 # FAST + SLOW: CTC head (fast) + SCRIPT (slow) on ONE shared cache-aware encoder.
 #
-#   sbatch launch/dfw_joint_ctc_fastslow.sh          # needs dfw_build_ctc_spe_1k.sh run once first
+#   sbatch launch/dfw_joint_ctc_fastslow.sh
 #
 # Config: streaming_stt_granary2_full_joint_ctc_script_fastslow.yaml (read its header).
 #   encoder  nemotron-speech-streaming-en-0.6b, FIXED chunked_limited [70,1], 80 ms frames (no stacking yet)
 #   slow     Qwen3-0.6B + SCRIPT, chunks 14/28/42 frames (80 ms), delay 3, cased + PnC
-#   fast     Linear -> CTC over a 1k SentencePiece, lowercase, no punctuation
+#   fast     Linear -> CTC over the CHAT 1k SentencePiece, cased + punctuated like SCRIPT
 #   loss     L_script + CTC_LOSS_WEIGHT * L_ctc, summed every step
 # Fresh start: pretrained encoder + base Qwen3-0.6B only; no warm start.
 #
@@ -54,7 +54,7 @@ CREATE_WANDB="${CREATE_WANDB:-true}"
 CHUNK_SIZES="${CHUNK_SIZES:-[14,28,42]}"      # 80 ms frames: 1.12 / 2.24 / 3.36 s
 VAL_CHUNK_SIZE="${VAL_CHUNK_SIZE:-28}"
 CTC_LOSS_WEIGHT="${CTC_LOSS_WEIGHT:-1.0}"
-CTC_TOKENIZER="${CTC_TOKENIZER:-${MYDIR}/tokenizers/ctc_1024_lower/tokenizer.model}"
+CTC_TOKENIZER="${CTC_TOKENIZER:-${MYDIR}/tokenizers/chat_1k_spe/tokenizer.model}"
 
 DELAY="${DELAY:-3}"
 DELAY_CANDIDATES="${DELAY_CANDIDATES:-[3]}"
@@ -80,7 +80,7 @@ TRAIN_INPUT_CFG=${HEH}/data_configs/granary_v2_en_full_d0.5_b0.5_dfw_qwen_aligne
 VAL_MANIFEST=${HEH}/data/mcv11_en_dev_aligned/mcv11_dev_clean_pcstrip_en_2k_qwen_aligned.json
 
 for f in "$CTC_TOKENIZER" "$PRETRAINED_LLM/config.json" "$PRETRAINED_ASR" "$TRAIN_INPUT_CFG" "$VAL_MANIFEST"; do
-    [[ -e "$f" ]] || { echo "ERROR: missing input: $f (the CTC tokenizer comes from launch/dfw_build_ctc_spe_1k.sh)" >&2; exit 1; }
+    [[ -e "$f" ]] || { echo "ERROR: missing input: $f " >&2; exit 1; }
 done
 
 # A job on a different node count writes to a DIFFERENT EXP_NAME so an interactive probe can

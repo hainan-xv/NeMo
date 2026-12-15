@@ -9,7 +9,7 @@
 #   slow  projector -> Qwen3-0.6B with SCRIPT: cased + punctuated words per chunk,
 #         ground-truth history, ordinary SCRIPT loss (no band). Chunks of 14/28/42
 #         frames (80 ms: 1.12/2.24/3.36 s), drawn per batch; emission delay 3.
-#   fast  Linear -> CTC over a 1k SentencePiece, lowercase + no punctuation.
+#   fast  Linear -> CTC over the CHAT 1k SentencePiece, cased + punctuated like SCRIPT.
 #         No forced alignment and no band: CTC marginalises over alignments.
 #
 #   L = L_script + ctc.loss_weight * L_ctc          (both summed on every step)
@@ -133,9 +133,8 @@ model:
   # CTC head (fast). Its presence selects JointCTCScriptModel in script_train.py.
   # A single Linear over the output of the modality adapter -- the very frames the LLM
   # receives -- onto a 1k SentencePiece vocabulary plus blank.
-  # Targets are lowercase, unpunctuated transcripts (parts/ctc_head.ctc_normalize,
-  # the same function that built the vocabulary's corpus).
-  # tokenizer_model is built by launch/dfw_build_ctc_spe_1k.sh; set by the launcher.
+  # Targets are the same cased, punctuated transcript SCRIPT sees (no normalization).
+  # tokenizer_model: the CHAT 1k vocabulary (hainanx/tokenizers/chat_1k_spe); set by the launcher.
   # ------------------------------------------------------------------
   ctc:
     tokenizer_model: ???
