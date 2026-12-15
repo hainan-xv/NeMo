@@ -46,6 +46,7 @@ from nemo.collections.speechlm2.parts.ctc_head import ctc_greedy_decode, ctc_tok
 from nemo.collections.speechlm2.parts.metrics.wer import WER
 from nemo.collections.speechlm2.parts.optim_setup import is_frozen
 from nemo.collections.speechlm2.parts.script_prompt import apply_text_style
+from nemo.collections.speechlm2.parts.script_stack import ScriptConformerStack
 from nemo.utils import logging
 
 
@@ -110,6 +111,26 @@ class JointCTCScriptModel(ScriptSTTModel):
         # LLM side only. Without this, a fresh LLM's large early SCRIPT gradients drag the shared
         # encoder away from what the CTC head was fit to.
         self.script_grad_to_encoder = bool(ctc_cfg.get("script_grad_to_encoder", True))
+        # Optional extra Conformer layers for the SCRIPT branch ONLY (wider look-ahead than the CTC encoder).
+        # They read the DETACHED frames, so they train on SCRIPT loss alone and the layers below keep
+        # training on CTC alone. Built here, from the encoder as constructed (pretrained weights).
+        stack_cfg = ctc_cfg.get("script_stack", None)
+        self.script_stack = None
+        self._skip_script_stack = False
+        if self._script_enabled and stack_cfg is not None and int(stack_cfg.get("layers", 0) or 0) > 0:
+            self.script_stack = ScriptConformerStack(
+                self.perception.encoder,
+                n_layers=int(stack_cfg.get("layers", 4)),
+                att_context_size=list(stack_cfg.get("att_context_size", [70, 13])),
+            )
+            # The stack's input must be detached or the "CTC alone trains the encoder" claim is false.
+            self.script_grad_to_encoder = False
+            logging.info(
+                "script_stack: %d extra Conformer layers, att_context_size=%s, %.1fM params (SCRIPT loss only)",
+                int(stack_cfg.get("layers", 4)),
+                list(stack_cfg.get("att_context_size", [70, 13])),
+                sum(p.numel() for p in self.script_stack.parameters()) / 1e6,
+            )
         self._cap_enc: Optional[torch.Tensor] = None
         self._cap_enc_len: Optional[torch.Tensor] = None
         self.perception.modality_adapter.register_forward_hook(self._capture_frames)
@@ -134,6 +155,10 @@ class JointCTCScriptModel(ScriptSTTModel):
         """
         if isinstance(output, (tuple, list)) and len(output) >= 2:
             self._cap_enc, self._cap_enc_len = output[0], output[1]
+            if self.script_stack is not None and not self._skip_script_stack:
+                # Frames for the LLM side go through the extra layers; the CTC stash above is untouched.
+                frames, lengths = self.script_stack(output[0].detach(), output[1])
+                return (frames, lengths, *output[2:])
             if not self.script_grad_to_encoder:
                 return (output[0].detach(), *output[1:])
 
@@ -257,8 +282,12 @@ class JointCTCScriptModel(ScriptSTTModel):
         """Frames at ``chunk``'s look-ahead, as ``(B, D, T)`` + lengths."""
         self._set_encoder_att_context(int(chunk))
         self._cap_enc = self._cap_enc_len = None
-        with torch.no_grad():
-            self.perception(input_signal=batch.audios, input_signal_length=batch.audio_lens)
+        self._skip_script_stack = True  # the CTC head reads the frames BELOW the stack; don't compute it
+        try:
+            with torch.no_grad():
+                self.perception(input_signal=batch.audios, input_signal_length=batch.audio_lens)
+        finally:
+            self._skip_script_stack = False
         return self._cap_enc, self._cap_enc_len
 
     def _eval_step(self, batch, name: str, batch_idx: int = 0) -> None:

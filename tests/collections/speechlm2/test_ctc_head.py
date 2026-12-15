@@ -154,6 +154,8 @@ def _model(sp, d=8):
     m.ctc_head = nn.Linear(d, m.ctc_vocab_size + 1)
     m._cap_enc = m._cap_enc_len = None
     m.script_grad_to_encoder = True
+    m.script_stack = None
+    m._skip_script_stack = False
     return m
 
 
@@ -299,3 +301,116 @@ def test_detached_script_path_leaves_the_encoder_to_ctc_alone(sp):
     ctc.backward()
     assert enc.weight.grad is not None and enc.weight.grad.abs().sum() > 0
     assert m.ctc_head.weight.grad is not None
+
+
+# ---------------------------------------------------------------------------
+# SCRIPT-only extra Conformer layers
+# ---------------------------------------------------------------------------
+from nemo.collections.asr.modules import ConformerEncoder  # noqa: E402
+from nemo.collections.speechlm2.parts.script_stack import ScriptConformerStack  # noqa: E402
+
+
+def _tiny_encoder(n_layers=3, d=32):
+    torch.manual_seed(0)
+    return ConformerEncoder(
+        feat_in=16,
+        n_layers=n_layers,
+        d_model=d,
+        feat_out=-1,
+        subsampling="striding",
+        subsampling_factor=4,
+        self_attention_model="rel_pos",
+        n_heads=4,
+        att_context_size=[70, 1],
+        att_context_style="chunked_limited",
+        conv_context_size="causal",
+        causal_downsampling=True,
+        dropout=0.0,
+        dropout_pre_encoder=0.0,
+        dropout_emb=0.0,
+        dropout_att=0.0,
+    ).eval()
+
+
+def test_stack_keeps_only_the_last_layers_and_their_weights():
+    enc = _tiny_encoder(3)
+    st = ScriptConformerStack(enc, n_layers=2, att_context_size=[70, 13])
+    assert len(st.enc.layers) == 2
+    for mine, theirs in zip(st.enc.layers, list(enc.layers)[-2:]):
+        for (_, a), (_, b) in zip(mine.state_dict().items(), theirs.state_dict().items()):
+            assert torch.equal(a, b)
+    assert st.enc.layers[0] is not enc.layers[1]  # a copy: training the stack must not move the encoder
+    assert all(p.requires_grad for p in st.parameters())
+
+
+@pytest.mark.parametrize("bad", [[70, 12], [70, -1], [-1, 13]])
+def test_stack_rejects_windows_that_do_not_tile_into_chunks(bad):
+    with pytest.raises(ValueError):
+        ScriptConformerStack(_tiny_encoder(), n_layers=1, att_context_size=bad)
+
+
+def test_stack_window_is_chunked_by_14_with_70_left():
+    enc = _tiny_encoder(3)
+    # ONE layer: with n layers the left receptive field compounds to n x 70 frames, as in any stacked encoder
+    st = ScriptConformerStack(enc, n_layers=1, att_context_size=[70, 13]).eval()
+    T, D = 140, 32
+    x = torch.randn(1, D, T)
+    ln = torch.tensor([T])
+    with torch.no_grad():
+        base, _ = st(x, ln)
+        # a change in a FUTURE chunk (frames 56..69 = chunk 4) must not move chunks 0..3
+        x2 = x.clone()
+        x2[:, :, 56:70] += torch.randn(1, D, 14) * 3  # random: a constant shift is erased by LayerNorm
+        out2, _ = st(x2, ln)
+        assert torch.allclose(base[:, :, :56], out2[:, :, :56], atol=1e-5)
+        # ...but frames in the SAME chunk see later frames of that chunk (right context 13)
+        x3 = x.clone()
+        x3[:, :, 27] += torch.randn(1, D) * 3  # last frame of chunk 1 (14..27)
+        out3, _ = st(x3, ln)
+        assert not torch.allclose(base[:, :, 14], out3[:, :, 14], atol=1e-5)
+        # Attention reaches back 5 chunks (frames 14..97 can see chunk 1); the layer's causal depthwise conv
+        # (kernel 31) then carries it up to 30 frames further. Beyond that, nothing: 98+30 = 128.
+        assert not torch.allclose(base[:, :, 97], out3[:, :, 97], atol=1e-5)
+        assert torch.allclose(base[:, :, 128:], out3[:, :, 128:], atol=1e-5)
+
+
+def test_stack_does_not_rescale_the_input_stream():
+    enc = _tiny_encoder(3)
+    st = ScriptConformerStack(enc, n_layers=1, att_context_size=[70, 13])
+    assert st.enc.xscale is None and st.enc.pos_enc.xscale is None
+    assert enc.xscale is not None  # the original encoder is untouched
+
+
+def test_stack_trains_on_script_loss_and_leaves_the_encoder_below_to_ctc(sp):
+    """Hooked into a model: SCRIPT gradient reaches the stack and proj, never the layers underneath."""
+    torch.manual_seed(0)
+    d = 32
+    m = _model(sp, d)
+    enc_below = nn.Linear(d, d)
+    m.script_stack = ScriptConformerStack(_tiny_encoder(2, d), n_layers=1, att_context_size=[70, 13])
+    m.script_grad_to_encoder = False
+    adapter, proj = _Adapter(), nn.Linear(d, 3)
+    adapter.register_forward_hook(m._capture_frames)
+    x = torch.randn(2, 28, d)
+    frames = enc_below(x).transpose(1, 2)
+    out, _ = adapter(frames, torch.tensor([28, 28]))
+    proj(out.transpose(1, 2)).pow(2).mean().backward()
+    assert enc_below.weight.grad is None
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in m.script_stack.parameters())
+    assert proj.weight.grad is not None
+    # CTC reads the frames BELOW the stack, with their graph intact
+    assert torch.equal(m._cap_enc.detach(), frames.detach())
+    m._ctc_logits(m._cap_enc).pow(2).mean().backward()
+    assert enc_below.weight.grad is not None and enc_below.weight.grad.abs().sum() > 0
+
+
+def test_skip_flag_returns_the_unstacked_frames(sp):
+    d = 32
+    m = _model(sp, d)
+    m.script_stack = ScriptConformerStack(_tiny_encoder(2, d), n_layers=1, att_context_size=[70, 13])
+    m._skip_script_stack = True
+    adapter = _Adapter()
+    adapter.register_forward_hook(m._capture_frames)
+    frames = torch.randn(1, d, 14)
+    out, _ = adapter(frames, torch.tensor([14]))
+    assert torch.equal(out, frames)
