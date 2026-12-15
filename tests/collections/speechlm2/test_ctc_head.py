@@ -66,6 +66,26 @@ def test_infeasible_utterance_is_dropped_and_counted_not_zeroed():
     assert torch.allclose(loss, only_ok, atol=1e-5)
 
 
+def test_mixed_batch_gradient_is_finite_and_zero_on_the_infeasible_row():
+    """REGRESSION: one infeasible utterance used to make the whole batch's gradient NaN."""
+    torch.manual_seed(0)
+    logits = torch.randn(3, 4, V + 1, requires_grad=True)
+    # row 0 needs 5 frames (infeasible at 4), row 1 needs 3 for [1,1] (repeat) -> feasible, row 2 fine
+    loss, bad, tot = ctc_token_loss(logits, torch.tensor([4, 4, 4]), [[1, 2, 3, 4, 1], [1, 1], [2, 3]], BLANK)
+    loss.backward()
+    assert bad == 1 and tot == 3
+    assert torch.isfinite(loss) and torch.isfinite(logits.grad).all()
+    assert float(logits.grad[0].abs().sum()) == 0.0
+    assert float(logits.grad[1].abs().sum()) > 0.0
+
+
+def test_repeated_tokens_need_a_blank_frame():
+    # [1, 1] needs 3 frames: at 2 it is infeasible, at 3 it is not.
+    _, bad2, _ = ctc_token_loss(torch.randn(1, 2, V + 1), torch.tensor([2]), [[1, 1]], BLANK)
+    _, bad3, _ = ctc_token_loss(torch.randn(1, 3, V + 1), torch.tensor([3]), [[1, 1]], BLANK)
+    assert bad2 == 1 and bad3 == 0
+
+
 def test_all_infeasible_gives_a_graph_connected_zero():
     logits = torch.randn(1, 2, V + 1, requires_grad=True)
     loss, bad, _ = ctc_token_loss(logits, torch.tensor([2]), [[1, 2, 3]], BLANK)

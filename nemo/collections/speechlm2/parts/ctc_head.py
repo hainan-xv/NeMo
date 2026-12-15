@@ -47,9 +47,10 @@ def ctc_token_loss(
         log-likelihood of the FEASIBLE utterances divided by their token count --
         a per-token mean, the same scale as the LLM head's loss, so a loss weight
         of 1 means what it reads as. Infeasible utterances (fewer frames than the
-        target needs, counting forced blanks between repeated tokens) have an
-        infinite loss; they are dropped and COUNTED rather than zeroed, because a
-        silent ``zero_infinity`` would train on a quietly easier distribution.
+        target needs, counting forced blanks between repeated tokens) are dropped
+        from the average and COUNTED, because silently training on only the easy
+        utterances would shift the distribution unnoticed. Their gradient is exactly
+        zero (see ``zero_infinity`` below), never NaN.
 
         When nothing is feasible the result is ``logits.sum() * 0``: a graph-
         connected zero, so every rank still produces a gradient for the head and
@@ -64,9 +65,21 @@ def ctc_token_loss(
     in_len = enc_len.to(device=logits.device, dtype=torch.long).clamp(max=t)
 
     logp = F.log_softmax(logits.float(), dim=-1).transpose(0, 1)  # (T, B, V+1)
-    per_seq = F.ctc_loss(logp, flat_t, in_len, lens, blank=blank, reduction="none", zero_infinity=False)
-    ok = torch.isfinite(per_seq)
+
+    # FEASIBILITY IS DECIDED FROM THE LENGTHS, not from the loss value. CTC needs one frame per
+    # token plus a blank between every pair of identical neighbours.
+    repeats = torch.tensor(
+        [sum(1 for i in range(1, len(x)) if x[i] == x[i - 1]) for x in targets], dtype=torch.long, device=logits.device
+    )
+    ok = in_len >= lens + repeats
     n_bad = int((~ok).sum().item())
+
+    # zero_infinity=True is REQUIRED, not a convenience. With False an infeasible row has an
+    # infinite loss, and its BACKWARD computes inf - inf = NaN -- which indexing the row out of the
+    # sum afterwards does not prevent (0 * NaN is still NaN), so a single too-short utterance
+    # poisons every gradient in the batch. With True those rows get loss 0 and gradient 0, and
+    # `ok` removes them from the average and the token count.
+    per_seq = F.ctc_loss(logp, flat_t, in_len, lens, blank=blank, reduction="none", zero_infinity=True)
     n_tok = lens[ok].sum()
     if not bool(ok.any()) or int(n_tok.item()) == 0:
         # Nothing to supervise (all infeasible, or every kept target empty): keep the
