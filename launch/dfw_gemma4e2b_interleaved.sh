@@ -28,8 +28,8 @@
 #   * encoder [70,13] with chunk 14 (right context = chunk-1, set per batch by the model). Multi-chunk [14,28,42] is NOT used:
 #     the chunked_limited encoder needs left % (right+1) == 0 and 70 % 28, 70 % 42 fail it.
 # VALIDATION is a real autoregressive decode (model.val_wer_decode) over the whole 2k manifest, logged as val_wer; the checkpoint
-# monitor is val_wer (min), top-5 kept -- the same selection rule as the SCRIPT run. (The first run, dfw_gemma4e2b_interleaved_n2,
-# monitored teacher-forced val_acc and kept one checkpoint.)
+# monitor is val_wer (min), top-5 kept -- the same selection rule as the SCRIPT run. SAME EXP_NAME as the first run, which
+# monitored teacher-forced val_acc and kept one checkpoint: this RESUMES it (weights, optimizer, step, wandb run) from its -last.
 # Logits are the full 262k vocabulary (no chunked readout on this model), so the bucket batch is HALF the SCRIPT run's: tune
 # it with oomptimizer if the first steps OOM (an OOM shows up as a bare SIGTERM in error-*.out).
 # ============================================================================
@@ -49,7 +49,7 @@ WANDB_ENTITY_NAME="${WANDB_ENTITY_NAME:-hainanx}"   # per user: runs stay under 
 
 CONFIG_PATH=/code/examples/speechlm2/conf
 CONFIG_NAME="${CONFIG_NAME:-streaming_stt_granary2_full_interleaved_gemma4}"
-EXP_NAME="${EXP_NAME:-dfw_gemma4e2b_interleaved_wer_n2}"
+EXP_NAME="${EXP_NAME:-dfw_gemma4e2b_interleaved_n2}"
 
 MAX_STEPS="${MAX_STEPS:-500000}"
 LR="${LR:-5e-5}"
