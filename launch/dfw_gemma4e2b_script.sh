@@ -64,7 +64,7 @@ MAX_DURATION="${MAX_DURATION:-20}"
 BUCKET_BINS="${BUCKET_BINS:-[4.32,6.0,7.04,7.92,8.8,9.6,10.4,11.12,11.89,12.66,13.47,14.8,16.92,20.0]}"
 # Sized like the Qwen3-4B arms (proven on this hardware): E2B has ~1.9B transformer + 0.4B embedding parameters and a
 # 262k vocabulary, so the logit readout is chunked (LOGIT_CHUNK). NOT tuned for Gemma -- oomptimizer it before trusting it.
-BUCKET_BATCH_SIZE="${BUCKET_BATCH_SIZE:-[12,9,8,7,6,6,5,5,4,4,4,3,3,2]}"
+BUCKET_BATCH_SIZE="${BUCKET_BATCH_SIZE:-[6,5,4,4,3,3,3,3,2,2,2,2,2,1]}"
 BRANCH_GROUP_SIZE="${BRANCH_GROUP_SIZE:-0}"
 BRANCH_GROUP_TOKENS="${BRANCH_GROUP_TOKENS:-2000}"
 LOGIT_CHUNK="${LOGIT_CHUNK:-1024}"
