@@ -323,6 +323,13 @@ class StreamingSTTModelConfig:
     val_max_new_tokens_per_chunk: int = 24
     # Use the state-machine decoder for validation (the bulk-prefill chunked decoder is the default for fixed chunks).
     val_state_machine: bool = False
+    # Training WER: every N steps, greedy-decode the first ``train_wer_max_utts`` utterances of the just-finished batch and log
+    # ``training_batch_wer`` -- same name, cadence and meaning as ScriptSTTModel. 0 disables.
+    train_wer_every_n_steps: int = 0
+    train_wer_max_utts: int = 4
+    # Extra per-step diagnostics (sequence length, target counts, blank/non-blank loss split). Off => only the metrics both
+    # model families share. Only consulted when ``val_wer_decode`` is on; the legacy logging always logs them.
+    log_detailed_train_metrics: bool = False
 
 
 @dataclass
@@ -1215,6 +1222,28 @@ class StreamingSTTModel(LightningModule, HFHubMixin):
                 )
 
         B, L = inputs["input_embeds"].shape[:2]
+        if self.core_cfg.val_wer_decode:
+            # Same metric set and names as ScriptSTTModel (train_loss, learning_rate; training_batch_wer comes from
+            # on_train_batch_end). The interleaved-only breakdown (blank/non-blank loss, aux classifier, ...) is opt-in.
+            metrics = {
+                "train_loss": loss,
+                "learning_rate": torch.as_tensor(
+                    self.trainer.optimizers[0].param_groups[0]["lr"] if self._trainer is not None else 0
+                ),
+            }
+            if self.core_cfg.log_detailed_train_metrics:
+                metrics.update(
+                    {
+                        "num_targets": num_targets.float(),
+                        "sequence_length": float(L),
+                        "target_to_input_ratio": num_targets / (B * L),
+                        "loss_blank": loss_blank,
+                        "loss_nonblank": loss_nonblank,
+                        "blank_ratio": num_blank.float() / num_targets,
+                    }
+                )
+            self.log_dict(metrics, on_step=True)
+            return {"loss": loss}
         self.log_dict(
             {
                 "loss": loss,
@@ -1399,16 +1428,67 @@ class StreamingSTTModel(LightningModule, HFHubMixin):
         self._partial_wer_refs.clear()
         self._partial_wer_hyps.clear()
 
+    def _decode_system_prompt(self) -> str:
+        prompt = getattr(getattr(getattr(self, "dataset", None), "cfg", None), "system_prompt", None)
+        return prompt or "Transcribe the audio into text."
+
+    def on_train_batch_end(self, outputs, batch, batch_idx: int) -> None:
+        """Drive the training-WER decode AFTER the step is completely finished (never inside training_step: toggling
+        train/eval between a forward and its activation-checkpoint recompute corrupts the recompute)."""
+        super().on_train_batch_end(outputs, batch, batch_idx)
+        self._maybe_log_training_wer(batch)
+
+    def _maybe_log_training_wer(self, batch: StreamingSTTBatch) -> None:
+        """``training_batch_wer`` on a bounded sample of the batch; mirrors ScriptSTTModel (same cadence knobs, a real decode,
+        module train/eval flags saved and restored exactly, any failure swallowed so a metric can never kill a run)."""
+        every = int(getattr(self.core_cfg, "train_wer_every_n_steps", 0) or 0)
+        if every <= 0 or self._trainer is None:
+            return
+        step = int(self.trainer.global_step)
+        if step == 0 or step % every != 0:
+            return
+        n = max(int(getattr(self.core_cfg, "train_wer_max_utts", 4) or 4), 1)
+        refs = list(batch.text or [])[:n]
+        if not refs or batch.audios is None:
+            return
+        was_training = {name: m.training for name, m in self.named_modules()}
+        try:
+            self.eval()
+            with torch.no_grad():
+                result = self.generate(
+                    batch.audios[: len(refs)],
+                    batch.audio_lens[: len(refs)],
+                    system_prompt=self._decode_system_prompt(),
+                    max_new_tokens=self.core_cfg.val_max_new_tokens_per_chunk,
+                    generation_config=GenerationConfig(do_sample=False),
+                    chunk_size_override=batch.chunk_size if batch.chunk_size and batch.chunk_size > 0 else None,
+                    use_state_machine_inference=self.core_cfg.val_state_machine,
+                    return_alignments=False,
+                )
+            metric = WER(normalize=False, verbose=False)
+            metric.update("train", refs=refs, hyps=[str(h) for h in result.texts])
+            for metric_name, value in metric.compute().items():
+                if metric_name == "wer":
+                    self.log("training_batch_wer", value.to(self.device), on_step=True)
+        except Exception as e:  # pragma: no cover - never let a metric kill training
+            logging.warning("training_batch_wer skipped: %r", e)
+        finally:
+            for mod_name, m in self.named_modules():
+                if mod_name in was_training:
+                    m.train(was_training[mod_name])
+            if batch.chunk_size and batch.chunk_size > 0:
+                self._set_encoder_att_context(batch.chunk_size)
+
     def _decode_val_batch(self, batch: StreamingSTTBatch, name: str) -> None:
         """Autoregressively decode one validation batch with ``generate`` and stash (ref, hyp) for the epoch-end WER."""
-        prompt = getattr(getattr(getattr(self, "dataset", None), "cfg", None), "system_prompt", None)
+        prompt = self._decode_system_prompt()
         chunk = self.core_cfg.val_decode_chunk_size or (
             batch.chunk_size if batch.chunk_size and batch.chunk_size > 0 else None
         )
         result = self.generate(
             batch.audios,
             batch.audio_lens,
-            system_prompt=prompt or "Transcribe the audio into text.",
+            system_prompt=prompt,
             max_new_tokens=self.core_cfg.val_max_new_tokens_per_chunk,
             generation_config=GenerationConfig(do_sample=False),
             chunk_size_override=chunk,
@@ -1432,6 +1512,11 @@ class StreamingSTTModel(LightningModule, HFHubMixin):
             self._eval_step(batch, "val", batch_idx)
 
     def _eval_step(self, batch: StreamingSTTBatch, name: str, batch_idx: int = 0) -> None:
+        if self.core_cfg.val_wer_decode:
+            # Decode-only validation, like ScriptSTTModel: no teacher-forced loss / accuracy is computed or logged, only
+            # val_wer / val_wer_verbatim from a real autoregressive decode.
+            self._decode_val_batch(batch, name)
+            return
         if self.forced_aligner is not None:
             alignments = self.forced_aligner.align(batch.audios, batch.audio_lens, batch.text)
             # Use the validation dataset (val-only overrides such as a pinned
@@ -1530,9 +1615,6 @@ class StreamingSTTModel(LightningModule, HFHubMixin):
                 self._partial_aux_pos_total[name].append(pos_mask.sum().detach())
                 self._partial_aux_neg_correct[name].append((correct & neg_mask).sum().detach())
                 self._partial_aux_neg_total[name].append(neg_mask.sum().detach())
-
-        if self.core_cfg.val_wer_decode:
-            self._decode_val_batch(batch, name)
 
         # Log decoded predictions vs references periodically (first sample in batch).
         if batch_idx % self.core_cfg.log_every_n_steps == 0:

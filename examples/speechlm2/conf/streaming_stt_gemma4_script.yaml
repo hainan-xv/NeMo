@@ -1,0 +1,263 @@
+# ============================================================================
+# GEMMA 4 pure SCRIPT. Counterpart of streaming_stt_granary2_full_interleaved_gemma4.yaml: the two differ ONLY in the model
+# class (ScriptSTTModel vs StreamingSTTModel) and what that class needs (prompt control / dataset knobs vs the compact template
+# and Gemma special tokens). Encoder, chunk sizes, delay, optimiser, schedule, data, validation decode and top-5-on-val_wer
+# checkpointing are the same. Independent of the joint CTC+SCRIPT work (no CTC head, no encoder_chunk_size pin).
+#
+#   encoder  nemotron-speech-streaming-en-0.6b, chunked_limited [84, x]: the look-ahead x follows each batch's chunk
+#            (right = chunk - 1), and the left context is 84 so that 84 % chunk == 0 for 14, 28 and 42.
+#   chunks   14 / 28 / 42 frames (1.12 / 2.24 / 3.36 s), drawn per batch; validation decodes at 28.
+#   delay    3 frames, cased + PnC.
+#   metrics  train_loss, learning_rate, training_batch_wer (decode of 4 utts / 500 steps), val_wer, val_wer_verbatim.
+# ============================================================================
+model:
+  pretrained_llm: ???
+  pretrained_asr: ???
+  load_llm_weights: true
+  load_asr_weights: true
+
+  sample_rate: 16000
+  blank_token: ""            # no-blank: silent chunks emit <|im_end|>
+  # One LLM audio position = one encoder frame (80 ms). The dataset lays out audio
+  # slots on THIS grid, so it must match the modality adapter's subsampling_factor
+  # (1 here, IdentityConnector) or the slot count and the embedding count disagree.
+  # When stacking is added this becomes 0.16 with a StackingConnector of factor 2.
+  frame_length_in_secs: 0.08
+  # SCRIPT chunk sizes in 80 ms frames: 14 / 28 / 42 = 1.12 / 2.24 / 3.36 s, the same
+  # chunks as the stream_mc arm. Drawn per batch.
+  chunk_size: [14, 28, 42]
+  script_min_chunk_size: 0
+  loss_sampling: false
+  # chunked_limited requires left % (right+1) == 0 for every chunk drawn: 84 % 14 == 84 % 28 == 84 % 42 == 0. Only the LEFT
+  # entry is authoritative; the right context is set per batch to chunk - 1 (13 / 27 / 41).
+  att_context_size: [84, 13]
+
+  # --- Attention backend (the only change from the baseline recipe) ---
+  # dense | flex | script -- all mathematically identical. See the header for
+  # measured memory/step-time; decoding always falls back to SDPA.
+  attn_backend: flex
+  # Let each branch's audio block attend ITSELF both ways. The whole chunk
+  # has already arrived when the branch starts and the model waits for the
+  # boundary regardless, so this is streaming-legal and costs no FLOPs --
+  # the block is computed then masked either way. Declared here so Hydra
+  # accepts a plain override; struct mode refuses unknown keys.
+  bidirectional_audio: false
+  # MODALITY-LOCAL EARLY LAYERS on the ENCODER-BASED arm. n=0.
+  #
+  # This is a harder test of the idea than the encoder-free arms were. There the
+  # motivation was that the lower LLM layers ARE the encoder, so letting them do
+  # acoustics undisturbed is natural. Here a pretrained 24-layer Conformer has
+  # already done that work before the LLM sees anything, so if the constraint still
+  # helps it is a more general effect than that story predicts.
+  #
+  # Measured on the encoder-FREE unified model: n=4 gave 10.06 / 8.09 macro against
+  # 10.58 / 8.56 for n=0, about 5% at both operating points, with zero added
+  # parameters. n=0 here is the matched control.
+  modality_local_layers: 0
+  activation_checkpointing: true
+
+  # --- SCRIPT ---
+  # M: each branch's audio window spans chunks [k-M .. k]. 0 = current chunk only.
+  # Must match data.dataset.audio_history_chunks (script_train.py asserts this).
+  audio_history_chunks: 0
+
+  # --- Prompt control ---
+  # Must match data.dataset.prompt_control (script_train.py asserts this).
+  # generate() renders the control sentence through the same function the
+  # dataset used, and rejects the knobs outright when this is false.
+  prompt_control: true
+  # Whether the instruction NAMES the chunk size. False makes the instruction
+  # chunk-size independent, so two fronts decoding at different chunk sizes
+  # share one [instruction][history] prefix -- and therefore one prefill. The
+  # chunk size stays learnable because the audio window is exactly that wide.
+  # data.dataset interpolates this, so one override flips both and they can
+  # never disagree.
+  prompt_include_chunk_size: true
+
+  # Decode-only validation. val_chunk_size pins one well-supported chunk size
+  # instead of the largest candidate (whose look-ahead can be slow to stream).
+  # The other three pin the operating point validation decodes at; references
+  # are restyled to match, so val_wer measures recognition, not style.
+  val_chunk_size: 28
+  val_num_delay_frames: 3
+  val_capitalization: true
+  val_punctuation: true
+  # Bound the per-chunk prefill at inference (0 = unlimited full history).
+  max_history_tokens: 0
+  # Sub-batch size for the offline encode; keeps subsampling conv tensors within
+  # 32-bit CUDA indexing on long, length-sorted clips.
+  encode_batch_size: 8
+  log_detailed_train_metrics: false
+
+  freeze_speech_encoder: false
+  freeze_modality_adapter: false
+  freeze_modality_proj: false
+  # FALSE for full finetuning. This flag -- not the lora block -- is what keeps
+  # Qwen3 frozen: _apply_freeze_config() freezes self.llm.model whenever it is
+  # true, regardless of LoRA. Removing `lora:` while leaving this true gave a
+  # model with NO language-side learning capacity (922M trainable, all encoder)
+  # and training diverged to val_wer 4.22.
+  freeze_llm_model: false
+  freeze_llm_head: false
+  freeze_embed_tokens: false
+
+  freeze_params: []
+  prevent_freeze_params: []
+
+  # NO lora block -> FULL finetuning. The model gates on `if "lora" in cfg`,
+  # so removing it leaves the whole Qwen3-1.7B trainable alongside the encoder.
+  #
+  # Why: with LoRA the adapter defaulted to q_proj/v_proj only (PEFT's Qwen3
+  # default), so the LLM could reweight what it attends to but could not change
+  # any feedforward transform. That made the encoder the only component able to
+  # learn acoustic refinement, which confounds every encoder-look-ahead result:
+  # a causal-encoder arm could not have been rescued by the LLM even in
+  # principle. Full finetuning removes that confound.
+  perception:
+    modality_adapter:
+      _target_: nemo.collections.speechlm2.modules.perception.IdentityConnector
+      # Frames pass through unchanged (80 ms). d_model is read by perception to size
+      # perception.proj (1024 -> the LLM's hidden size); the connector ignores it.
+      d_model: 1024
+    encoder:
+      # The cache-aware encoder otherwise all-reduces max audio length every
+      # forward, which desyncs the data-dependent validation decode across ranks.
+      sync_max_audio_length: false
+
+  optimizer:
+    _target_: torch.optim.AdamW
+    lr: 1e-4
+    betas: [0.9, 0.98]
+    weight_decay: 1e-3
+    foreach: true
+
+  lr_scheduler:
+    _target_: nemo.core.optim.lr_scheduler.CosineAnnealing
+    warmup_steps: 10000
+    min_lr: 1e-6
+    max_steps: ${trainer.max_steps}
+
+data:
+  # --- ScriptSTTDataset config ---
+  dataset:
+    sample_rate: ${model.sample_rate}
+    frame_length_in_secs: ${model.frame_length_in_secs}
+    chunk_size: ${model.chunk_size}
+    audio_history_chunks: ${model.audio_history_chunks}
+
+    # --- Prompt control (paired with model.prompt_control) ---
+    prompt_control: ${model.prompt_control}
+    prompt_include_chunk_size: ${model.prompt_include_chunk_size}
+    # Delays in frames (0.08s each): 0 -> 0.00s ... 8 -> 0.64s. num_delay_frames
+    # below is the fallback used only when prompt_control is off.
+    # 3 frames (0.24 s), as in the earlier stream arms. SCRIPT-only: the CTC head has
+    # no delay. Matches model.val_num_delay_frames.
+    delay_candidates: [3]
+    capitalization_prob: 0.5
+    punctuation_prob: 0.5
+    # Draw the FIRST chunk's width per batch so chunk boundaries are not locked
+    # to multiples of chunk_size. Declared here (not only on the dataclass) so
+    # Hydra will accept a plain override -- struct mode refuses to set a key the
+    # config does not already contain.
+    random_first_chunk: false
+    control_seed: 5678
+    num_delay_frames: 3
+    audio_tag: "<audio>"
+    blank_token: ${model.blank_token}
+    system_role: system
+    system_prompt: "You are doing streaming speech recognition. Given the transcript so far and the representation of the next audio chunk, output the words spoken in that chunk."
+
+  # Decode-only val_wer runs generate() on raw audio; pin a single fixed size.
+  val_dataset_overrides:
+    chunk_size: 28
+    # Validation is decode-only: it uses the audio and batch.text, never the
+    # constructed targets, and the operating point comes from the model's val_*
+    # settings. Drawing controls here would just add nondeterminism, so leave it off.
+    prompt_control: false
+    # Validation stays on the UNIFORM grid even when training randomises it, so
+    # val_wer remains comparable with every earlier run. The point of the
+    # ragged grid is to remove the model's dependence on grid phase; whether it
+    # worked is measured by re-running the phase sweep on the checkpoint, not
+    # by a val_wer computed on shifted grids.
+    random_first_chunk: false
+
+  # --- Lhotse dataloader config ---
+  train_ds:
+    sample_rate: ${data.dataset.sample_rate}
+    input_cfg: /lustre/fsw/portfolios/llmservice/projects/llmservice_nemo_speechlm/users/dongjig/aligned_amos/granary_v2_en_pnc_qwen_aligned_filtered/granary_v2_en_pnc_qwen_aligned_filtered_safe_iad_s3_audio.yaml
+    skip_missing_manifest_entries: true
+    manifest_filepath: null
+    seed: 42
+    shuffle: true
+    shard_seed: "randomized"
+    num_workers: 8
+    force_iterable_dataset: true
+    use_bucketing: true
+    bucket_duration_bins: [4.32,6.0,7.04,7.92,8.8,9.6,10.4,11.12,11.89,12.66,13.47,14.8,16.92,20.0,22.4,29.44,35.0,39.6]
+    bucket_batch_size: [38,29,25,22,20,18,17,15,14,13,12,11,10,8,7,6,5,4]
+    max_duration: 54
+    pad_extra_duration: 0.5
+    pad_extra_duration_prob: 1.0
+
+  validation_ds:
+    datasets:
+      mcv_11_dev:
+        manifest_filepath: /lustre/fsw/portfolios/llmservice/projects/llmservice_nemo_speechlm/users/dongjig/aligned_amos/steve_val_mmlpc_mcv11_2k/mcv11_dev_clean_pcstrip_en_2k_qwen_aligned.json
+    sample_rate: ${data.dataset.sample_rate}
+    batch_size: 4
+    num_workers: 4
+    seed: 42
+    shard_seed: "randomized"
+    shuffle: false
+    pad_extra_duration: 0.5
+    pad_extra_duration_prob: 1.0
+
+trainer:
+  devices: -1
+  accelerator: gpu
+  num_nodes: 1
+  precision: bf16-true
+  logger: false
+  enable_checkpointing: false
+  use_distributed_sampler: false
+  max_steps: 200000
+  limit_train_batches: 2000
+  val_check_interval: ${trainer.limit_train_batches}
+  log_every_n_steps: 10
+  num_sanity_val_steps: 1
+  gradient_clip_val: 1.0
+  accumulate_grad_batches: 1
+  strategy:
+    _target_: lightning.pytorch.strategies.DDPStrategy
+    gradient_as_bucket_view: true
+    find_unused_parameters: true
+
+
+exp_manager:
+  exp_dir: null
+  explicit_log_dir: null
+  name: streaming_stt_granary2_script_flex
+  create_tensorboard_logger: true
+  create_checkpoint_callback: true
+  use_datetime_version: true
+  max_time_per_run: "00:03:50:00"
+
+  resume_from_checkpoint: null
+  resume_if_exists: true
+  resume_ignore_no_checkpoint: true
+
+  create_wandb_logger: false
+  wandb_logger_kwargs:
+    name: ${exp_manager.name}
+    project: null
+    resume: true
+
+  checkpoint_callback_params:
+    filename: "{step}-{val_wer:.4f}"
+    monitor: val_wer
+    mode: min
+    every_n_train_steps: null
+    every_n_epochs: 1
+    save_top_k: 5
+    always_save_nemo: false
+    save_nemo_on_train_end: false

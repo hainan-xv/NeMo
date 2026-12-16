@@ -9,6 +9,8 @@ model:
   compact_template: true            # no chat template on the base checkpoint: <audio>*N <eoa> TEXT <eos>
   end_of_audio_token: "<|turn>"     # Gemma 4 start-of-turn (id 105)
   audio_tag: "<|audio>"
+  train_wer_every_n_steps: 500
+  train_wer_max_utts: 4
   val_wer_decode: true            # val_wer from a real autoregressive decode (generate), as SCRIPT does
   val_max_new_tokens_per_chunk: 24
   frame_length_in_secs: 0.08
@@ -18,12 +20,12 @@ model:
   # 13); override per call with generate(chunk_size_override=N) or the eval
   # script's chunk_size_override. All entries must be positive (fixed chunking);
   # this cannot be combined with dynamic (0) / offline (-1) modes.
-  chunk_size: [14]
-  # Encoder attention look-ahead. The LEFT context (70) is fixed; the RIGHT
+  chunk_size: [14, 28, 42]
+  # Encoder attention look-ahead. The LEFT context (84) is fixed; the RIGHT
   # context (look-ahead) is set automatically each batch to (chunk_size - 1) and
   # at inference to (resolved_chunk_size - 1). The value below is the default for
-  # the longest chunk (14 -> 13); only the left entry is authoritative.
-  att_context_size: [70, 13]
+  # the longest chunk (42 -> 41); only the left entry is authoritative.
+  att_context_size: [84, 13]
   audio_pad_to: 0
 
   freeze_speech_encoder: false
@@ -78,7 +80,7 @@ data:
     system_prompt: "Transcribe the audio into text."
 
   val_dataset_overrides:
-    chunk_size: 14
+    chunk_size: 28
 
   # --- Lhotse dataloader config ---
   train_ds:

@@ -2,7 +2,7 @@
 #SBATCH -A nemotron_speechprod_asr
 #SBATCH -J nemotron_speechprod_asr:gemma4e2b-interleaved-dfw
 #SBATCH -p batch
-#SBATCH -N 2
+#SBATCH -N 4
 #SBATCH --gpus-per-node=8
 #SBATCH -t 04:00:00
 #SBATCH --time-min 04:00:00
@@ -14,24 +14,23 @@
 #SBATCH --output=slurm_out/%x=%j --error=slurm_out/%x=%j
 #SBATCH --exclude=pool0-00407,pool0-01815
 # ============================================================================
-# INTERLEAVED (StreamingSTTModel) with Gemma 4 E2B: the counterpart of dfw_gemma4e2b_script_interactive.sh. Audio frames and
-# text alternate in ONE growing sequence with a persistent KV cache (no SCRIPT re-prefill). Pretrained Nemotron streaming
-# encoder + base Gemma, both trained with the LM loss only; no CTC, no warm start. Batch, 2 nodes.
+# Gemma 4 E2B, INTERLEAVED -- batch, 4 node(s).   sbatch launch/dfw_gemma4e2b_interleaved.sh
 #
-#   sbatch launch/dfw_gemma4e2b_interleaved.sh
+# Recipe shared by the two Gemma 4 E2B models of this project (independent of the joint CTC+SCRIPT work): pretrained Nemotron
+# streaming encoder + base Gemma, trained with the LM loss only, no CTC, no warm start. They differ ONLY in the model class:
+#   SCRIPT       dfw_gemma4e2b_script[_interactive].sh        config streaming_stt_gemma4_script.yaml
+#   interleaved  dfw_gemma4e2b_interleaved[_interactive].sh   config streaming_stt_granary2_full_interleaved_gemma4.yaml
+# and what that class needs (Gemma special tokens + compact template for interleaved). Identical: encoder chunked_limited [84, x]
+# (x = chunk - 1 per batch; 84 % 14 == 84 % 28 == 84 % 42 == 0), chunks 14/28/42 drawn per batch, delay 3, LR 5e-5, warmup 2000,
+# data, validation decode at chunk 28 over the whole 2k manifest, top-5 checkpoints on val_wer, and the same wandb metrics
+# (train_loss, learning_rate, training_batch_wer, val_wer, val_wer_verbatim). WandB project SpeechlmGemma, entity hainanx.
+# Needs the one-time setup (weights + transformers 5.x overlay): sbatch launch/dfw_setup_gemma4.sh
 #
-# Gemma-specific (config streaming_stt_granary2_full_interleaved_gemma4.yaml):
-#   * the base checkpoint has NO chat template -> compact_template=true (<|audio>*N <|turn> TEXT <eos>); the system prefix is
-#     rendered by hand in apply_chat_template_ids.
-#   * every special token is an in-vocab Gemma token (audio_tag <|audio>, end-of-audio <|turn>, blank <|channel>): adding new
-#     ones would resize the embedding table but NOT Gemma's per-layer-embedding table.
-#   * encoder [70,13] with chunk 14 (right context = chunk-1, set per batch by the model). Multi-chunk [14,28,42] is NOT used:
-#     the chunked_limited encoder needs left % (right+1) == 0 and 70 % 28, 70 % 42 fail it.
-# VALIDATION is a real autoregressive decode (model.val_wer_decode) over the whole 2k manifest, logged as val_wer; the checkpoint
-# monitor is val_wer (min), top-5 kept -- the same selection rule as the SCRIPT run. SAME EXP_NAME as the first run, which
-# monitored teacher-forced val_acc and kept one checkpoint: this RESUMES it (weights, optimizer, step, wandb run) from its -last.
-# Logits are the full 262k vocabulary (no chunked readout on this model), so the bucket batch is HALF the SCRIPT run's: tune
-# it with oomptimizer if the first steps OOM (an OOM shows up as a bare SIGTERM in error-*.out).
+# Interleaved: audio frames and text alternate in ONE growing sequence with a persistent KV cache (no SCRIPT re-prefill). The base
+# checkpoint has no chat template -> compact_template (<|audio>*N <|turn> TEXT <eos>), and every special token is an in-vocab Gemma
+# token (audio_tag <|audio>, end-of-audio <|turn>, blank <|channel>): adding new ones would resize the embedding table but NOT
+# Gemma's per-layer-embedding table. Logits are the full 262k vocabulary (no chunked readout), so the bucket batch is half the
+# SCRIPT one -- tune with oomptimizer if the first steps OOM (an OOM shows up as a bare SIGTERM in error-*.out).
 # ============================================================================
 set -uo pipefail
 mkdir -p slurm_out
@@ -49,7 +48,7 @@ WANDB_ENTITY_NAME="${WANDB_ENTITY_NAME:-hainanx}"   # per user: runs stay under 
 
 CONFIG_PATH=/code/examples/speechlm2/conf
 CONFIG_NAME="${CONFIG_NAME:-streaming_stt_granary2_full_interleaved_gemma4}"
-EXP_NAME="${EXP_NAME:-dfw_gemma4e2b_interleaved_n2}"
+EXP_NAME="${EXP_NAME:-gemma4e2b_interleaved_n4}"
 
 MAX_STEPS="${MAX_STEPS:-500000}"
 LR="${LR:-5e-5}"
@@ -57,7 +56,7 @@ WARMUP_STEPS="${WARMUP_STEPS:-2000}"
 VAL_CHECK_INTERVAL="${VAL_CHECK_INTERVAL:-2000}"
 CREATE_WANDB="${CREATE_WANDB:-true}"
 
-CHUNK_SIZES="${CHUNK_SIZES:-[14]}"      # 80 ms frames: 1.12 s
+CHUNK_SIZES="${CHUNK_SIZES:-[14,28,42]}"      # 80 ms frames: 1.12 / 2.24 / 3.36 s
 
 DELAY="${DELAY:-3}"
 
@@ -118,7 +117,7 @@ MOUNTS="--container-mounts=${CODE_DIR}:/code,${RESULTS_DIR}:/results,${HFCACHE}:
 read -r -d '' cmd <<EOF
 echo "*******STARTING********" \
 && nvidia-smi \
-&& echo "*** RECIPE: ${CONFIG_NAME} (DFW, interleaved, Gemma 4 E2B | chunks ${CHUNK_SIZES} | enc [70,13] | delay=${DELAY}) ***" \
+&& echo "*** RECIPE: ${CONFIG_NAME} (DFW, interleaved, Gemma 4 E2B | chunks ${CHUNK_SIZES} | enc [84,x] | delay=${DELAY}) ***" \
 && export WANDB_API_KEY=${WANDB} WANDB_ENTITY=${WANDB_ENTITY_NAME} \
 && export HF_HOME="/hfcache/" \
 && export HF_TOKEN=${HF_TOKEN} \

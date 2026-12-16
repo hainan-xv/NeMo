@@ -2,7 +2,7 @@
 #SBATCH -A nemotron_speechprod_asr
 #SBATCH -J nemotron_speechprod_asr:gemma4e2b-script-dfw
 #SBATCH -p batch
-#SBATCH -N 2
+#SBATCH -N 4
 #SBATCH --gpus-per-node=8
 #SBATCH -t 04:00:00
 #SBATCH --time-min 04:00:00
@@ -14,17 +14,19 @@
 #SBATCH --output=slurm_out/%x=%j --error=slurm_out/%x=%j
 #SBATCH --exclude=pool0-00407,pool0-01815
 # ============================================================================
-# PURE SCRIPT with Gemma 4 E2B (google/gemma-4-E2B) as the LLM. No CTC head, no joint training, no warm start:
-# pretrained Nemotron streaming encoder + base Gemma, both trained with the SCRIPT loss only. Independent of the
-# joint CTC+SCRIPT work. Needs the one-time setup (weights + transformers 5.x overlay): sbatch launch/dfw_setup_gemma4.sh
-# See nemo/collections/speechlm2/parts/gemma4.py for what Gemma changes (PLE lookup, per-layer sliding masks, softcap).
+# Gemma 4 E2B, SCRIPT -- batch, 4 node(s).   sbatch launch/dfw_gemma4e2b_script.sh
 #
-#   sbatch launch/dfw_gemma4e2b_script.sh
+# Recipe shared by the two Gemma 4 E2B models of this project (independent of the joint CTC+SCRIPT work): pretrained Nemotron
+# streaming encoder + base Gemma, trained with the LM loss only, no CTC, no warm start. They differ ONLY in the model class:
+#   SCRIPT       dfw_gemma4e2b_script[_interactive].sh        config streaming_stt_gemma4_script.yaml
+#   interleaved  dfw_gemma4e2b_interleaved[_interactive].sh   config streaming_stt_granary2_full_interleaved_gemma4.yaml
+# and what that class needs (Gemma special tokens + compact template for interleaved). Identical: encoder chunked_limited [84, x]
+# (x = chunk - 1 per batch; 84 % 14 == 84 % 28 == 84 % 42 == 0), chunks 14/28/42 drawn per batch, delay 3, LR 5e-5, warmup 2000,
+# data, validation decode at chunk 28 over the whole 2k manifest, top-5 checkpoints on val_wer, and the same wandb metrics
+# (train_loss, learning_rate, training_batch_wer, val_wer, val_wer_verbatim). WandB project SpeechlmGemma, entity hainanx.
+# Needs the one-time setup (weights + transformers 5.x overlay): sbatch launch/dfw_setup_gemma4.sh
 #
-# Config: streaming_stt_granary2_full_joint_ctc_script_fastslow.yaml with its model.ctc block DELETED (~model.ctc),
-# which makes script_train.py build plain ScriptSTTModel. Encoder chunked_limited [70,1], SCRIPT chunks 14/28/42
-# frames (80 ms), delay 3, cased + PnC. WandB: training_batch_wer / val_wer, train_loss.
-# Batch copy of the interactive launcher: same EXP_NAME, so it RESUMES the interactive run's checkpoints (top-5 by val_wer).
+# SCRIPT: Gemma specifics live in nemo/collections/speechlm2/parts/gemma4.py (per-layer-embedding lookup, per-layer-type masks, softcap).
 # ============================================================================
 set -uo pipefail
 mkdir -p slurm_out
@@ -41,8 +43,8 @@ PROJECT_NAME="${PROJECT_NAME:-SpeechlmGemma}"
 WANDB_ENTITY_NAME="${WANDB_ENTITY_NAME:-hainanx}"   # per user: runs stay under the hainanx entity (corporate token)
 
 CONFIG_PATH=/code/examples/speechlm2/conf
-CONFIG_NAME="${CONFIG_NAME:-streaming_stt_granary2_full_joint_ctc_script_fastslow}"
-EXP_NAME="${EXP_NAME:-dfw_gemma4e2b_pure_script_n2}"
+CONFIG_NAME="${CONFIG_NAME:-streaming_stt_gemma4_script}"
+EXP_NAME="${EXP_NAME:-gemma4e2b_script_n4}"
 
 MAX_STEPS="${MAX_STEPS:-500000}"
 LR="${LR:-5e-5}"
@@ -120,7 +122,7 @@ MOUNTS="--container-mounts=${CODE_DIR}:/code,${RESULTS_DIR}:/results,${HFCACHE}:
 read -r -d '' cmd <<EOF
 echo "*******STARTING********" \
 && nvidia-smi \
-&& echo "*** RECIPE: ${CONFIG_NAME} (DFW, pure SCRIPT, Gemma 4 E2B | chunks ${CHUNK_SIZES} | enc [70,1] | delay=${DELAY}) ***" \
+&& echo "*** RECIPE: ${CONFIG_NAME} (DFW, pure SCRIPT, Gemma 4 E2B | chunks ${CHUNK_SIZES} | enc [84,x] | delay=${DELAY}) ***" \
 && export WANDB_API_KEY=${WANDB} WANDB_ENTITY=${WANDB_ENTITY_NAME} \
 && export HF_HOME="/hfcache/" \
 && export HF_TOKEN=${HF_TOKEN} \
@@ -144,7 +146,6 @@ echo "*******STARTING********" \
     --config-name=${CONFIG_NAME} \
     model.pretrained_llm=${PRETRAINED_LLM} \
     model.pretrained_asr=${PRETRAINED_ASR} \
-    '~model.ctc' \
     '++model.audio_open_token="<|audio>"' \
     '++model.audio_close_token="<audio|>"' \
     '++data.dataset.audio_open_token="<|audio>"' \
