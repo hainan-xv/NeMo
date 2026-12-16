@@ -13,7 +13,7 @@
 #SBATCH --output=slurm_out/%x=%j --error=slurm_out/%x=%j
 #SBATCH --exclude=pool0-00407,pool0-01815
 # Open-ASR leaderboard eval of the INTERLEAVED Gemma 4 E2B model (StreamingSTTModel, driver speechlm_leaderboard_eval.py), on an
-# standalone top-5 average (dfw_gemma4e2b_avg5.sh); chunk 14|28|42 as positional arg (trained multi-chunk); state machine by default.
+# top-5 average done in-job by the harness; chunk 14|28|42 as positional arg (trained multi-chunk); state machine by default.
 #   sbatch -J nemotron_speechprod_asr:gemma4e2b-interleaved-eval-c28 launch/dfw_gemma4e2b_interleaved_eval.sh 28
 # STATE_MACHINE=0 gives bulk-prefill (worse: 9.04 vs 6.80 macro at chunk 14 on the old run); the mode changes the results dir (_sm suffix). Gemma 4 needs the transformers overlay.
 set -euo pipefail
@@ -31,8 +31,7 @@ PRETRAINED_ASR="${PRETRAINED_ASR:-${DFW}/users/heh/pretrained_models/huggingface
 
 export EXP_NAME="${EXP_NAME:-gemma4e2b_interleaved_n4}"
 export CHUNK_SIZE="${1:-${CHUNK_SIZE:-14}}"     # 14 | 28 | 42 (trained multi-chunk)
-export CKPT="${CKPT:-${OUTPUT_PREFIX}/results/${PROJECT}/${EXP_NAME}/averaged_top5/avg5.ckpt}"
-export RESULTS_SUFFIX="${RESULTS_SUFFIX:-avg5}"
+export RUN_AVERAGING=1   # harness averages the top-5 in-job; later chunks reuse the cached file
 export EVAL_DRIVER=speechlm_leaderboard_eval.py
 export MODEL_CLASS=nemo.collections.speechlm2.models.streaming_stt_model.StreamingSTTModel
 export SYSTEM_PROMPT="${SYSTEM_PROMPT:-Transcribe the audio into text.}"   # data.dataset.system_prompt of the interleaved config
@@ -43,10 +42,10 @@ EXTRA="--emit_delay_frames 0 --pretrained_llm ${PRETRAINED_LLM} --pretrained_asr
 [[ "$STATE_MACHINE" == "1" ]] && EXTRA="${EXTRA} --state_machine"
 export EXTRA_EVAL_ARGS="${EXTRA}"
 
-for p in "${CACHE_DIR}" "${PYTHONPATH_PREFIX}/transformers" "${PRETRAINED_LLM}/config.json" "${CKPT}"; do
+for p in "${CACHE_DIR}" "${PYTHONPATH_PREFIX}/transformers" "${PRETRAINED_LLM}/config.json"; do
     [[ -e "$p" ]] || { echo "ERROR: missing ${p}" >&2; exit 1; }
 done
-echo "==> Gemma 4 E2B interleaved, chunk ${CHUNK_SIZE}, STATE_MACHINE=${STATE_MACHINE}, ckpt ${CKPT}"
+echo "==> Gemma 4 E2B interleaved, chunk ${CHUNK_SIZE}, STATE_MACHINE=${STATE_MACHINE}"
 
 resolve_launch_dir() {
     [[ -n "${SLURM_SUBMIT_DIR:-}" && -f "${SLURM_SUBMIT_DIR}/launch/eval_leaderboard.sh" ]] && { echo "${SLURM_SUBMIT_DIR}/launch"; return; }
