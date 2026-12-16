@@ -1,0 +1,62 @@
+#!/bin/bash
+#SBATCH -A nemotron_speechprod_asr
+#SBATCH -p batch
+#SBATCH -N 1
+#SBATCH --gpus-per-node=8
+#SBATCH --exclusive
+#SBATCH -t 03:55:00
+#SBATCH --time-min 02:00:00
+#SBATCH -J nemotron_speechprod_asr:gemma4e2b-script-lbavg
+#SBATCH --overcommit
+#SBATCH --mem=0
+#SBATCH --ntasks-per-node=1
+#SBATCH --output=slurm_out/%x=%j --error=slurm_out/%x=%j
+#SBATCH --exclude=pool0-00407,pool0-01815
+# Open-ASR leaderboard eval of the pure-SCRIPT Gemma 4 E2B model, TOP-5 AVERAGED, at one decode chunk size.
+#   sbatch -J nemotron_speechprod_asr:gemma4e2b-script-lbavg-c28 launch/dfw_gemma4e2b_script_lbavg.sh 28     # 14 | 28 | 42
+# The model trained at chunks [14,28,42] (multi-chunk), so all three are in-distribution; do not eval other sizes.
+# Reads the _lb SNAPSHOT (launch/dfw_gemma4e2b_lb_snapshot.sh must have run): the live run rotates its checkpoints and the
+# harness re-averages whenever a newer input appears. The 5 inputs are steps 12k-20k (span 1.7x), averaged once and cached.
+# Gemma 4 needs transformers >= 5.5, which the container lacks: PYTHONPATH_PREFIX puts the overlay built by dfw_setup_gemma4.sh first.
+set -euo pipefail
+mkdir -p slurm_out
+DFW=/lustre/fsw/portfolios/nemotron/projects/nemotron_speechprod_asr
+export OUTPUT_PREFIX="${OUTPUT_PREFIX:-${DFW}/hainanx}"
+export CODE_DIR="${CODE_DIR:-${OUTPUT_PREFIX}/NeMo_SCRIPT_cc}"
+export CONTAINER="${CONTAINER:-${DFW}/users/heh/containers/nemo-26.02-streaming-speechlm.sqsh}"
+export CACHE_DIR="${CACHE_DIR:-${OUTPUT_PREFIX}/leaderboard_cache}"
+export H_DIR="${H_DIR:-${DFW}/users/heh}"
+export PROJECT="${PROJECT:-SpeechlmGemma}"
+export PYTHONPATH_PREFIX="${PYTHONPATH_PREFIX:-${OUTPUT_PREFIX}/py_overlay/transformers5}"
+export PRETRAINED_LLM="${PRETRAINED_LLM:-${OUTPUT_PREFIX}/pretrained_models/huggingface/google/gemma-4-E2B}"
+export PRETRAINED_ASR="${PRETRAINED_ASR:-${DFW}/users/heh/pretrained_models/huggingface/nvidia/nemotron-speech-streaming-en-0.6b/nemotron-speech-streaming-en-0.6b.nemo}"
+
+export CHUNK_SIZE="${1:-${CHUNK_SIZE:-14}}"
+export EXP_NAME="dfw_gemma4e2b_pure_script_n2_lb"
+export RUN_AVERAGING=1
+export EMIT_CHUNK_IDS=1
+# Same decode controls as the other SCRIPT evals; training used delay 3 and cap/punct sampled at 0.5.
+export PROMPT_CONTROL="${PROMPT_CONTROL:-1}"
+export NUM_DELAY_FRAMES="${NUM_DELAY_FRAMES:-3}"
+export CAPITALIZATION="${CAPITALIZATION:-1}"
+export PUNCTUATION="${PUNCTUATION:-1}"
+export FORCE_WORD_START="${FORCE_WORD_START:-1}"
+export EVAL_TAG="gemma4e2b_script_avg5_c${CHUNK_SIZE}"
+export MODEL_CLASS="${MODEL_CLASS:-nemo.collections.speechlm2.models.script_model.ScriptSTTModel}"
+# The training system prompt (streaming_stt_granary2_full_joint_ctc_script_fastslow.yaml data.dataset.system_prompt).
+export SYSTEM_PROMPT="${SYSTEM_PROMPT:-You are doing streaming speech recognition. Given the transcript so far and the representation of the next audio chunk, output the words spoken in that chunk.}"
+
+for p in "${CACHE_DIR}" "${PYTHONPATH_PREFIX}/transformers" "${PRETRAINED_LLM}/config.json" \
+         "${OUTPUT_PREFIX}/results/${PROJECT}/${EXP_NAME}/${EXP_NAME}/checkpoints"; do
+    [[ -e "$p" ]] || { echo "ERROR: missing ${p} (run launch/dfw_gemma4e2b_lb_snapshot.sh / dfw_setup_gemma4.sh first)" >&2; exit 1; }
+done
+echo "==> Gemma 4 E2B pure SCRIPT, TOP-5 averaged, chunk ${CHUNK_SIZE}"
+
+# sbatch copies $0 into Slurm's spool dir, so resolve siblings via SLURM_SUBMIT_DIR.
+resolve_launch_dir() {
+    [[ -n "${SLURM_SUBMIT_DIR:-}" && -f "${SLURM_SUBMIT_DIR}/launch/eval_leaderboard.sh" ]] && { echo "${SLURM_SUBMIT_DIR}/launch"; return; }
+    [[ -n "${SLURM_SUBMIT_DIR:-}" && -f "${SLURM_SUBMIT_DIR}/eval_leaderboard.sh" ]] && { echo "${SLURM_SUBMIT_DIR}"; return; }
+    [[ -f "${CODE_DIR}/launch/eval_leaderboard.sh" ]] && { echo "${CODE_DIR}/launch"; return; }
+    echo "ERROR: cannot locate eval_leaderboard.sh" >&2; exit 1
+}
+exec bash "$(resolve_launch_dir)/eval_leaderboard.sh"

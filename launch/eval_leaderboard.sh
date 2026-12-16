@@ -430,7 +430,7 @@ echo "*******STARTING LEADERBOARD EVAL********" \
 && nvidia-smi \
 && cd /code \
 && echo "CODE COMMIT:" && git rev-parse HEAD \
-&& export PYTHONPATH="/code/.:\${PYTHONPATH}" \
+&& export PYTHONPATH="${PYTHONPATH_PREFIX:+${PYTHONPATH_PREFIX}:}/code/.:\${PYTHONPATH}" \
 && export OMP_NUM_THREADS=1 \
 && export HF_HOME="/hfcache/" \
 && export HF_TOKEN=${HF_TOKEN} \
