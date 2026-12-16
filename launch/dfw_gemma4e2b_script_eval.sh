@@ -33,8 +33,11 @@ export PRETRAINED_LLM="${PRETRAINED_LLM:-${OUTPUT_PREFIX}/pretrained_models/hugg
 export PRETRAINED_ASR="${PRETRAINED_ASR:-${DFW}/users/heh/pretrained_models/huggingface/nvidia/nemotron-speech-streaming-en-0.6b/nemotron-speech-streaming-en-0.6b.nemo}"
 
 export CHUNK_SIZE="${1:-${CHUNK_SIZE:-14}}"
-export EXP_NAME="dfw_gemma4e2b_pure_script_n2"
-if [[ "${AVERAGE:-0}" == "1" ]]; then export RUN_AVERAGING=1; else export RUN_AVERAGING=0 USE_LAST=1; fi
+export EXP_NAME="${EXP_NAME:-gemma4e2b_script_n4}"
+# AVG5=1 (default): the standalone top-5 average written by dfw_gemma4e2b_avg5.sh. AVG5=0: the rolling -last.ckpt.
+if [[ "${AVG5:-1}" == "1" ]]; then
+    export RUN_AVERAGING=0 CKPT="${OUTPUT_PREFIX}/results/${PROJECT}/${EXP_NAME}/averaged_top5/avg5.ckpt" RESULTS_SUFFIX=avg5
+else export RUN_AVERAGING=0 USE_LAST=1; fi
 export EMIT_CHUNK_IDS=1
 # Same decode controls as the other SCRIPT evals; training used delay 3 and cap/punct sampled at 0.5.
 export PROMPT_CONTROL="${PROMPT_CONTROL:-1}"
@@ -42,16 +45,16 @@ export NUM_DELAY_FRAMES="${NUM_DELAY_FRAMES:-3}"
 export CAPITALIZATION="${CAPITALIZATION:-1}"
 export PUNCTUATION="${PUNCTUATION:-1}"
 export FORCE_WORD_START="${FORCE_WORD_START:-1}"
-export EVAL_TAG="gemma4e2b_script_last_c${CHUNK_SIZE}"
+export EVAL_TAG="${EXP_NAME}_c${CHUNK_SIZE}"
 export MODEL_CLASS="${MODEL_CLASS:-nemo.collections.speechlm2.models.script_model.ScriptSTTModel}"
 # The training system prompt (streaming_stt_granary2_full_joint_ctc_script_fastslow.yaml data.dataset.system_prompt).
 export SYSTEM_PROMPT="${SYSTEM_PROMPT:-You are doing streaming speech recognition. Given the transcript so far and the representation of the next audio chunk, output the words spoken in that chunk.}"
 
 for p in "${CACHE_DIR}" "${PYTHONPATH_PREFIX}/transformers" "${PRETRAINED_LLM}/config.json" \
-         "${OUTPUT_PREFIX}/results/${PROJECT}/${EXP_NAME}/${EXP_NAME}/checkpoints"; do
+         "${OUTPUT_PREFIX}/results/${PROJECT}/${EXP_NAME}/${EXP_NAME}/checkpoints" ${CKPT:+"$CKPT"}; do
     [[ -e "$p" ]] || { echo "ERROR: missing ${p} (run launch/dfw_setup_gemma4.sh first)" >&2; exit 1; }
 done
-echo "==> Gemma 4 E2B pure SCRIPT, $([[ "${AVERAGE:-0}" == "1" ]] && echo top-5 averaged || echo latest checkpoint), chunk ${CHUNK_SIZE}"
+echo "==> Gemma 4 E2B pure SCRIPT, $([[ "${AVG5:-1}" == "1" ]] && echo top-5 averaged || echo latest checkpoint), chunk ${CHUNK_SIZE}"
 
 # sbatch copies $0 into Slurm's spool dir, so resolve siblings via SLURM_SUBMIT_DIR.
 resolve_launch_dir() {
