@@ -9,6 +9,8 @@ model:
   compact_template: true            # no chat template on the base checkpoint: <audio>*N <eoa> TEXT <eos>
   end_of_audio_token: "<|turn>"     # Gemma 4 start-of-turn (id 105)
   audio_tag: "<|audio>"
+  val_wer_decode: true            # val_wer from a real autoregressive decode (generate), as SCRIPT does
+  val_max_new_tokens_per_chunk: 24
   frame_length_in_secs: 0.08
   # --- Multi chunk-size training ---
   # A list of positive frame counts enables multi chunk-size training: one value
@@ -126,7 +128,7 @@ trainer:
   max_steps: 100000
   limit_train_batches: 5000
   val_check_interval: ${trainer.limit_train_batches}
-  limit_val_batches: 10
+  limit_val_batches: 1.0     # the whole 2k validation manifest: val_wer is a decode, ranked across checkpoints
   log_every_n_steps: 10
   num_sanity_val_steps: 1
   gradient_clip_val: 1.0
@@ -157,11 +159,11 @@ exp_manager:
     resume: true
 
   checkpoint_callback_params:
-    filename: "{step}"
-    monitor: val_acc
-    mode: max
+    filename: "{step}-{val_wer:.4f}"
+    monitor: val_wer          # decoded WER (model.val_wer_decode), like SCRIPT -- not teacher-forced accuracy
+    mode: min
     every_n_train_steps: null
     every_n_epochs: 1
-    save_top_k: 1
+    save_top_k: 5
     always_save_nemo: false
     save_nemo_on_train_end: false

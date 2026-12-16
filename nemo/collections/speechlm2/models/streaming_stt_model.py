@@ -46,10 +46,11 @@ from nemo.collections.speechlm2.data.streaming_stt_dataset import (
     resolve_pad_id,
 )
 from nemo.collections.speechlm2.parts.alignments import ForcedAligner
+from nemo.collections.speechlm2.parts.gemma4 import install_ple_lookup
 from nemo.collections.speechlm2.parts.hf_hub import HFHubMixin
 from nemo.collections.speechlm2.parts.lora import maybe_install_lora
+from nemo.collections.speechlm2.parts.metrics.wer import WER
 from nemo.collections.speechlm2.parts.optim_setup import configure_optimizers, is_frozen
-from nemo.collections.speechlm2.parts.gemma4 import install_ple_lookup
 from nemo.collections.speechlm2.parts.pretrained import load_pretrained_hf, move_embedding, setup_perception
 from nemo.collections.speechlm2.parts.utils import freeze_module, to_dataclass, unfreeze_module
 from nemo.utils import logging
@@ -311,6 +312,17 @@ class StreamingSTTModelConfig:
     # Unlike exp_manager.resume_from_checkpoint this restores no optimizer state
     # and no step counter, so max_steps counts THIS run's steps.
     init_weights_from: str = ""
+    # Validation WER from a real autoregressive decode (``generate``), exactly like SCRIPT's val_wer. Off by default: the
+    # historical validation is teacher-forced (val_loss / val_acc), which says little about decode quality and cannot rank
+    # checkpoints for the leaderboard. When on, ``val_wer`` (Whisper-normalised) and ``val_wer_verbatim`` are logged from the
+    # decoded strings (corpus WER over all ranks); point the checkpoint monitor at ``val_wer`` (mode: min).
+    val_wer_decode: bool = False
+    # Decode chunk size in frames; None = the validation batch's own chunk size (data.val_dataset_overrides.chunk_size).
+    val_decode_chunk_size: Optional[int] = None
+    # Per-chunk token cap during the validation decode.
+    val_max_new_tokens_per_chunk: int = 24
+    # Use the state-machine decoder for validation (the bulk-prefill chunked decoder is the default for fixed chunks).
+    val_state_machine: bool = False
 
 
 @dataclass
@@ -1289,6 +1301,8 @@ class StreamingSTTModel(LightningModule, HFHubMixin):
     # ------------------------------------------------------------------
 
     def on_validation_epoch_start(self) -> None:
+        self._partial_wer_refs: dict[str, list] = defaultdict(list)
+        self._partial_wer_hyps: dict[str, list] = defaultdict(list)
         self._partial_val_losses: dict[str, list] = defaultdict(list)
         self._partial_accuracies: dict[str, list] = defaultdict(list)
         # Per-class TP/total counts for the aux chunk classifier. Aggregated
@@ -1315,6 +1329,8 @@ class StreamingSTTModel(LightningModule, HFHubMixin):
         if accuracies:
             self.log("val_acc", torch.stack(accuracies).mean(), on_epoch=True, sync_dist=True)
 
+        self._log_decoded_val_wer()
+
         # --- Aux chunk classifier: macro accuracy ---
         # Sum per-class counts across the epoch and compute pos/neg accuracy
         # once at the end. Macro acc = (pos_acc + neg_acc) / 2 — class-balanced.
@@ -1340,6 +1356,71 @@ class StreamingSTTModel(LightningModule, HFHubMixin):
         self._partial_aux_pos_total.clear()
         self._partial_aux_neg_correct.clear()
         self._partial_aux_neg_total.clear()
+
+    def _log_decoded_val_wer(self) -> None:
+        """Corpus WER over the strings decoded in ``_eval_step`` (``val_wer_decode``), gathered across ranks.
+
+        Averaging rank-local WERs would be wrong when ranks see different word counts, so the strings are gathered and
+        scored once. Two normalisations over the SAME strings: ``val_wer`` (Whisper-normalised; the checkpoint monitor) and
+        ``val_wer_verbatim`` (raw text, what the ASR collection reports) -- same names and meaning as ScriptSTTModel.
+        """
+        if not self.core_cfg.val_wer_decode:
+            return
+        local = {
+            n: {"refs": self._partial_wer_refs[n], "hyps": self._partial_wer_hyps[n]} for n in self._partial_wer_refs
+        }
+        if torch.distributed.is_initialized():
+            gathered = [None] * torch.distributed.get_world_size()
+            torch.distributed.all_gather_object(gathered, local)
+        else:
+            gathered = [local]
+        wer, wer_verbatim = WER(normalize=True, verbose=False), WER(normalize=False, verbose=False)
+        has_data = False
+        for rank_data in gathered:
+            for name, values in rank_data.items():
+                has_data = has_data or bool(values["refs"])
+                wer.update(name, refs=values["refs"], hyps=values["hyps"])
+                wer_verbatim.update(name, refs=values["refs"], hyps=values["hyps"])
+        if has_data:
+            for metric_name, metric_value in wer.compute().items():
+                self.log(
+                    "val_wer" if metric_name == "wer" else f"val_{metric_name}",
+                    metric_value.to(self.device),
+                    on_epoch=True,
+                    sync_dist=False,
+                )
+            for metric_name, metric_value in wer_verbatim.compute().items():
+                self.log(
+                    "val_wer_verbatim" if metric_name == "wer" else f"val_{metric_name}_verbatim",
+                    metric_value.to(self.device),
+                    on_epoch=True,
+                    sync_dist=False,
+                )
+        self._partial_wer_refs.clear()
+        self._partial_wer_hyps.clear()
+
+    def _decode_val_batch(self, batch: StreamingSTTBatch, name: str) -> None:
+        """Autoregressively decode one validation batch with ``generate`` and stash (ref, hyp) for the epoch-end WER."""
+        prompt = getattr(getattr(getattr(self, "dataset", None), "cfg", None), "system_prompt", None)
+        chunk = self.core_cfg.val_decode_chunk_size or (
+            batch.chunk_size if batch.chunk_size and batch.chunk_size > 0 else None
+        )
+        result = self.generate(
+            batch.audios,
+            batch.audio_lens,
+            system_prompt=prompt or "Transcribe the audio into text.",
+            max_new_tokens=self.core_cfg.val_max_new_tokens_per_chunk,
+            generation_config=GenerationConfig(do_sample=False),
+            chunk_size_override=chunk,
+            use_state_machine_inference=self.core_cfg.val_state_machine,
+            return_alignments=False,
+        )
+        hyps = list(result.texts)
+        refs = list(batch.text)
+        self._partial_wer_refs[name].extend(refs)
+        self._partial_wer_hyps[name].extend(hyps)
+        if refs:
+            logging.info("[%s] decode\n  ref: `%s`\n  hyp: `%s`", name, refs[0], hyps[0])
 
     def validation_step(self, batch, batch_idx: int):
         # Support multiple validation dataloaders ({name: batch} dict).
@@ -1449,6 +1530,9 @@ class StreamingSTTModel(LightningModule, HFHubMixin):
                 self._partial_aux_pos_total[name].append(pos_mask.sum().detach())
                 self._partial_aux_neg_correct[name].append((correct & neg_mask).sum().detach())
                 self._partial_aux_neg_total[name].append(neg_mask.sum().detach())
+
+        if self.core_cfg.val_wer_decode:
+            self._decode_val_batch(batch, name)
 
         # Log decoded predictions vs references periodically (first sample in batch).
         if batch_idx % self.core_cfg.log_every_n_steps == 0:

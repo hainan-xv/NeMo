@@ -27,6 +27,9 @@
 #     ones would resize the embedding table but NOT Gemma's per-layer-embedding table.
 #   * encoder [70,13] with chunk 14 (right context = chunk-1, set per batch by the model). Multi-chunk [14,28,42] is NOT used:
 #     the chunked_limited encoder needs left % (right+1) == 0 and 70 % 28, 70 % 42 fail it.
+# VALIDATION is a real autoregressive decode (model.val_wer_decode) over the whole 2k manifest, logged as val_wer; the checkpoint
+# monitor is val_wer (min), top-5 kept -- the same selection rule as the SCRIPT run. (The first run, dfw_gemma4e2b_interleaved_n2,
+# monitored teacher-forced val_acc and kept one checkpoint.)
 # Logits are the full 262k vocabulary (no chunked readout on this model), so the bucket batch is HALF the SCRIPT run's: tune
 # it with oomptimizer if the first steps OOM (an OOM shows up as a bare SIGTERM in error-*.out).
 # ============================================================================
@@ -46,7 +49,7 @@ WANDB_ENTITY_NAME="${WANDB_ENTITY_NAME:-hainanx}"   # per user: runs stay under 
 
 CONFIG_PATH=/code/examples/speechlm2/conf
 CONFIG_NAME="${CONFIG_NAME:-streaming_stt_granary2_full_interleaved_gemma4}"
-EXP_NAME="${EXP_NAME:-dfw_gemma4e2b_interleaved_n2}"
+EXP_NAME="${EXP_NAME:-dfw_gemma4e2b_interleaved_wer_n2}"
 
 MAX_STEPS="${MAX_STEPS:-500000}"
 LR="${LR:-5e-5}"
@@ -55,7 +58,6 @@ VAL_CHECK_INTERVAL="${VAL_CHECK_INTERVAL:-2000}"
 CREATE_WANDB="${CREATE_WANDB:-true}"
 
 CHUNK_SIZES="${CHUNK_SIZES:-[14]}"      # 80 ms frames: 1.12 s
-VAL_CHUNK_SIZE="${VAL_CHUNK_SIZE:-14}"
 
 DELAY="${DELAY:-3}"
 
@@ -150,7 +152,6 @@ echo "*******STARTING********" \
     ++data.train_ds.max_duration=${MAX_DURATION} \
     ++data.train_ds.bucket_duration_bins="${BUCKET_BINS}" \
     data.train_ds.bucket_batch_size="${BUCKET_BATCH_SIZE}" \
-    ++model.val_chunk_size=${VAL_CHUNK_SIZE} \
     ++model.val_max_new_tokens_per_chunk=${VAL_MAX_NEW_TOKENS} \
     data.train_ds.seed=${LHOTSE_RND_SEED} \
     data.validation_ds.datasets.mcv_11_dev.manifest_filepath=${VAL_MANIFEST} \
