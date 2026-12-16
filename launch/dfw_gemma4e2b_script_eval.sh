@@ -36,7 +36,8 @@ export CHUNK_SIZE="${1:-${CHUNK_SIZE:-14}}"
 export EXP_NAME="${EXP_NAME:-gemma4e2b_script_n4}"
 # Default: harness averages the top-5 in-job (cached, atomic write; later chunks reuse it). LAST=1 -> rolling -last.ckpt instead.
 if [[ "${LAST:-0}" == "1" ]]; then export RUN_AVERAGING=0 USE_LAST=1; else export RUN_AVERAGING=1; fi
-export EMIT_CHUNK_IDS=1
+# generate() rejects return_chunk_ids together with the state machine, so chunk ids are only recorded for the bulk decode.
+if [[ "${STATE_MACHINE:-}" == "1" ]]; then export EMIT_CHUNK_IDS=""; else export EMIT_CHUNK_IDS=1; fi
 # Same decode controls as the other SCRIPT evals; training used delay 3 and cap/punct sampled at 0.5.
 export PROMPT_CONTROL="${PROMPT_CONTROL:-1}"
 export NUM_DELAY_FRAMES="${NUM_DELAY_FRAMES:-3}"
