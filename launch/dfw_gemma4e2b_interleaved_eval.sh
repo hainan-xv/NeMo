@@ -36,6 +36,7 @@ export EVAL_DRIVER=speechlm_leaderboard_eval.py
 export MODEL_CLASS=nemo.collections.speechlm2.models.streaming_stt_model.StreamingSTTModel
 export SYSTEM_PROMPT="${SYSTEM_PROMPT:-Transcribe the audio into text.}"   # data.dataset.system_prompt of the interleaved config
 export EVAL_TAG="${EXP_NAME}_c${CHUNK_SIZE}"
+export PAD_EXTRA_SECONDS="${PAD_EXTRA_SECONDS:-0}"   # trained without trailing pad
 export STATE_MACHINE="${STATE_MACHINE:-1}"
 
 EXTRA="--emit_delay_frames 0 --pretrained_llm ${PRETRAINED_LLM} --pretrained_asr ${PRETRAINED_ASR} --streaming_embs"

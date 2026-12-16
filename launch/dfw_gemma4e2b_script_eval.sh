@@ -45,8 +45,11 @@ export PUNCTUATION="${PUNCTUATION:-1}"
 export FORCE_WORD_START="${FORCE_WORD_START:-1}"
 export EVAL_TAG="${EXP_NAME}_c${CHUNK_SIZE}"
 export MODEL_CLASS="${MODEL_CLASS:-nemo.collections.speechlm2.models.script_model.ScriptSTTModel}"
-# The training system prompt (streaming_stt_granary2_full_joint_ctc_script_fastslow.yaml data.dataset.system_prompt).
-export SYSTEM_PROMPT="${SYSTEM_PROMPT:-You are doing streaming speech recognition. Given the transcript so far and the representation of the next audio chunk, output the words spoken in that chunk.}"
+# The training system prompt (streaming_stt_gemma4_script.yaml data.dataset.system_prompt), same as the interleaved model.
+# Training has no trailing pad (pad_extra_duration removed), so eval pads none either. Evals of checkpoints from BEFORE that change
+# (old long prompt + 0.5 s pad) need SYSTEM_PROMPT and PAD_EXTRA_SECONDS=0.5 restored.
+export PAD_EXTRA_SECONDS="${PAD_EXTRA_SECONDS:-0}"
+export SYSTEM_PROMPT="${SYSTEM_PROMPT:-Transcribe the audio into text.}"
 
 for p in "${CACHE_DIR}" "${PYTHONPATH_PREFIX}/transformers" "${PRETRAINED_LLM}/config.json" \
          "${OUTPUT_PREFIX}/results/${PROJECT}/${EXP_NAME}/${EXP_NAME}/checkpoints"; do
