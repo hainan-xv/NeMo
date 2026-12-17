@@ -246,6 +246,7 @@ print('    tokenizer ->', dst)
     trainer.devices=${GPUS_PER_NODE} \
     trainer.num_nodes=\${SLURM_JOB_NUM_NODES} \
     ${INIT_CLAUSE} \
+    ${EXTRA_OVERRIDES:-} \
     ++exp_manager.exp_dir=/results/ \
     ++exp_manager.name=${EXP_NAME} \
     ++exp_manager.max_time_per_run=00:03:55:00 \

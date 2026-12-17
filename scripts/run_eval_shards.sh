@@ -61,7 +61,9 @@ for gpu in $(seq 0 $((NGPU - 1))); do
     log="${LOG_DIR}/shard_${gpu}.log"
     logs+=("$log")
     echo "  [gpu ${gpu}] shard ${gpu}/${NGPU} -> ${log}"
-    CUDA_VISIBLE_DEVICES="$gpu" python "$DRIVER" "${COMMON[@]}" \
+    # GPU_IDS="1,3" maps shard i to physical GPU i-th entry (a shared box with some GPUs busy); default is shard i -> GPU i.
+    IFS=', ' read -r -a _gpu_ids <<< "${GPU_IDS:-}"
+    CUDA_VISIBLE_DEVICES="${_gpu_ids[$gpu]:-$gpu}" python "$DRIVER" "${COMMON[@]}" \
         --num_shards "$NGPU" --shard_index "$gpu" --device 0 > "$log" 2>&1 &
     pids+=($!)
 done

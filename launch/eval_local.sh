@@ -131,8 +131,19 @@ case "$MODEL_KEY" in
         NEMOTRON_MODE="${NEMOTRON_MODE:-streaming}"
         DRIVER_ARGS="--mode ${NEMOTRON_MODE}"
         ;;
+    chat_fullctx64)
+        # CHAT (RNN-T, 1k vocab) full-context [64,64] arm, as a .nemo built by average_model_checkpoints.py from the
+        # latest checkpoint. OFFLINE number: the encoder needs 64 frames (5.1 s) of look-ahead. --full_context keeps the
+        # model's own bounded window; the joint still emits on the chunk grid. Pad 0.5 s like training (pad_extra_duration).
+        EXP="chat_rnnt1k_fullctx64"
+        CKPT="${CHAT_NEMO:-${CKPT_DIR}/chat_rnnt1k_fullctx64/avg/chat_rnnt1k_fullctx64_last-averaged.nemo}"
+        DRIVER="scripts/nemotron_leaderboard_eval.py"
+        MODEL_CLASS=""
+        SYSTEM_PROMPT=""
+        DRIVER_ARGS="--mode offline --full_context --pad_extra_seconds ${PAD_EXTRA_SECONDS}"
+        ;;
     *)
-        echo "ERROR: unknown model key '${MODEL_KEY}' (want script|fullctx|speechlm|nemotron)" >&2
+        echo "ERROR: unknown model key '${MODEL_KEY}' (want script|fullctx|speechlm|nemotron|chat_fullctx64)" >&2
         exit 1 ;;
 esac
 
@@ -189,7 +200,7 @@ COMMON=(
 # driver rather than passing flags one of them would reject:
 #   nemotron: --model_path, no --pad_extra_seconds, no LLM args
 #   script:   --ckpt_path, --model_class, --system_prompt, --max_new_tokens
-if [[ "$MODEL_KEY" == "nemotron" ]]; then
+if [[ "$MODEL_KEY" == "nemotron" || "$MODEL_KEY" == "chat_fullctx64" ]]; then
     COMMON+=(--model_path "$CKPT")
     # shellcheck disable=SC2206
     COMMON+=(${DRIVER_ARGS})

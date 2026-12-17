@@ -2,6 +2,8 @@
 # chunk 14. Only the ENCODER differs -- non-causal downsampling/conv, regular attention over 64 frames each side (5.1 s of
 # look-ahead, NOT streamable), batch-norm conv and no xscaling as the parakeet-tdt-0.6b-v2 donor expects (same deltas as
 # nemotron_chat_transducer_granary2_spe_fullctx.yaml vs its streaming twin) -- and chunk_size_candidates is off (see below).
+# NO trailing pad (pad_extra_duration 0) in train and validation, unlike cmp_chat_rnnt1k.yaml; the comments below that still
+# describe the 0.5 s pad are stale for this file.
 # CHAT transducer on Granary 2.0 -- BOTH training objectives.
 #
 # One config, one architecture, one vocabulary; `model.loss_type` selects whether
@@ -165,8 +167,8 @@ model:
     # Pad 0.5 s of silence onto every clip, as the speechlm2 recipes do and as
     # the leaderboard eval does (--pad_extra_seconds 0.5). Without it the
     # emission delay has no frames to land in at the end of an utterance.
-    pad_extra_duration: 0.5
-    pad_extra_duration_prob: 1.0
+    pad_extra_duration: 0.0
+    pad_extra_duration_prob: 0.0
 
     # text_field deliberately UNSET, matching the speechlm2 recipes that read
     # this same input_cfg. Setting it to "answer" made every TRAINING target
@@ -185,8 +187,8 @@ model:
     sample_rate: ${model.sample_rate}
     # Padded like training and like the leaderboard eval, so val_wer is measured
     # on the same audio shape the model is trained and evaluated on.
-    pad_extra_duration: 0.5
-    pad_extra_duration_prob: 1.0
+    pad_extra_duration: 0.0
+    pad_extra_duration_prob: 0.0
     batch_size: 8
     shuffle: false
     num_workers: 4

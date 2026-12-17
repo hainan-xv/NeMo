@@ -83,3 +83,25 @@ def test_results_are_labelled_offline_on_disk():
 def test_the_fullctx_launcher_requests_it():
     sh = (pathlib.Path(__file__).parents[3] / "launch" / "dfw_eval_chat_fullctx_parakeet.sh").read_text()
     assert "FULL_CONTEXT=1" in sh
+
+
+@pytest.mark.unit
+def test_bounded_full_context_model_keeps_its_symmetric_window():
+    """A non-causal arm trained at a fixed symmetric window (regular attention, [64, 64]) has exactly one supported
+    context, and it is not [-1, -1]. --full_context must keep it verbatim instead of refusing."""
+    enc = types.SimpleNamespace(
+        att_context_size_all=[[64, 64]], att_context_size=[64, 64], att_context_style="regular"
+    )
+    m = types.SimpleNamespace(encoder=enc)
+    assert _mod.resolve_att_context(m, chunk_size=14, full_context=True) == [64, 64]
+
+
+@pytest.mark.unit
+def test_bounded_window_is_not_accepted_for_a_chunked_streaming_model():
+    """The relaxation must not let a cache-aware (chunked_limited) model through --full_context."""
+    enc = types.SimpleNamespace(
+        att_context_size_all=[[64, 64]], att_context_size=[64, 64], att_context_style="chunked_limited"
+    )
+    m = types.SimpleNamespace(encoder=enc)
+    with pytest.raises(ValueError, match="cache-aware"):
+        _mod.resolve_att_context(m, chunk_size=14, full_context=True)

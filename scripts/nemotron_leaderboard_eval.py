@@ -142,6 +142,15 @@ def resolve_att_context(model, chunk_size: int, left_context: int = None, full_c
     # until the audio ends) and must not be compared to the streaming arms as
     # though it were.
     if full_context:
+        # A BOUNDED full-context arm (e.g. regular attention at a symmetric [64, 64], a non-causal encoder with a
+        # fixed window instead of the unlimited one) also has exactly one supported setting. Keep it verbatim: it is the
+        # context the model trained with, and there is no look-ahead to choose.
+        if (
+            len(supported) == 1
+            and supported[0] != [-1, -1]
+            and getattr(model.encoder, "att_context_style", None) == "regular"
+        ):
+            return supported[0]
         if supported != [[-1, -1]]:
             raise ValueError(
                 f"--full_context given, but this model supports {supported}. It is a cache-aware "
