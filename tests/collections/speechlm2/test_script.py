@@ -29,9 +29,11 @@ import contextlib
 import math
 import os
 import re
+import types
 
 import pytest
 import torch
+from omegaconf import OmegaConf
 
 from nemo.collections.speechlm2.data.streaming_stt_dataset import AUDIO_TOKEN_IDX, IGNORE_INDEX
 from nemo.collections.speechlm2.parts.alignments import WordAlignment
@@ -4157,3 +4159,112 @@ def test_scenarios_other_than_normal_are_refused_off_the_dense_backend():
             validate_mask_modes(["normal", "no_history"], [1, 1], backend, twod)
     with pytest.raises(ValueError):
         validate_mask_modes(["bogus"], [1], "dense", False)
+
+
+# ---------------------------------------------------------------------------
+# streaming_encode_frames must reproduce the offline chunk-limited encode
+# ---------------------------------------------------------------------------
+
+
+def _tiny_perception():
+    from nemo.collections.speechlm2.modules.perception import AudioPerceptionModule
+
+    cfg = OmegaConf.create(
+        {
+            "output_dim": 64,
+            "preprocessor": {
+                "_target_": "nemo.collections.asr.modules.AudioToMelSpectrogramPreprocessor",
+                "sample_rate": 16000,
+                "normalize": "NA",
+                "window_size": 0.025,
+                "window_stride": 0.01,
+                "features": 80,
+                "n_fft": 512,
+                "log": True,
+                "frame_splicing": 1,
+                "dither": 0.0,
+                "pad_to": 0,
+            },
+            "encoder": {
+                "_target_": "nemo.collections.asr.modules.ConformerEncoder",
+                "feat_in": 80,
+                "feat_out": -1,
+                "n_layers": 2,
+                "d_model": 64,
+                "subsampling": "dw_striding",
+                "subsampling_factor": 8,
+                "subsampling_conv_channels": 32,
+                "causal_downsampling": True,
+                "ff_expansion_factor": 2,
+                "self_attention_model": "rel_pos",
+                "n_heads": 4,
+                "att_context_size": [28, 13],
+                "att_context_style": "chunked_limited",
+                "conv_kernel_size": 9,
+                "conv_norm_type": "layer_norm",
+                "conv_context_size": "causal",
+                "dropout": 0.0,
+                "dropout_pre_encoder": 0.0,
+                "dropout_emb": 0.0,
+                "dropout_att": 0.0,
+                "pos_emb_max_len": 5000,
+            },
+            "modality_adapter": {
+                "_target_": "nemo.collections.speechlm2.modules.perception.IdentityConnector",
+                "d_model": 64,
+            },
+        }
+    )
+    return AudioPerceptionModule(cfg)
+
+
+def test_streaming_encode_matches_offline_chunk_limited():
+    from nemo.collections.speechlm2.models.streaming_stt_model import StreamingSTTModel as S
+    from nemo.collections.speechlm2.parts.script_fsm import streaming_encode_frames
+
+    torch.manual_seed(0)
+    perc = _tiny_perception().eval()
+    m = types.SimpleNamespace(perception=perc)
+    m.core_cfg = OmegaConf.create(
+        {
+            "att_context_size": [28, 13],
+            "encoder_chunk_size": None,
+            "sample_rate": 16000,
+            "frame_length_in_secs": 0.08,
+            "att_context_exact": False,
+        }
+    )
+    m.device = torch.device("cpu")
+    m._chunk_size_repr = 14
+    m._embed_ref_tensor = torch.zeros(1)
+    for n in [
+        "_set_encoder_att_context",
+        "_samples_per_encoder_frame",
+        "_mel_frames_per_encoder_frame",
+        "get_audio_feature_buffer",
+    ]:
+        setattr(m, n, types.MethodType(getattr(S, n), m))
+
+    cs = 14
+    n = 16000 * 12
+    audio = torch.randn(1, n) * 0.1
+    lens = torch.tensor([n])
+
+    # Leave the encoder in the state training / encode_frames() leave it in: look-ahead pinned for this chunk size but the
+    # cache-aware streaming config NOT recomputed (for a different chunk size). Streaming must still work.
+    m._set_encoder_att_context(28, recompute_streaming=True)
+    m._set_encoder_att_context(cs)
+    with torch.no_grad():
+        off, ol = perc(input_signal=audio, input_signal_length=lens)
+    off = off[0, : int(ol[0])]
+    st = streaming_encode_frames(m, audio, lens, cs)[0]
+    # The offline pass may emit one trailing frame beyond ceil(n / samples_per_frame); streaming_encode_frames returns the latter.
+    off = off[: st.shape[0]]
+    assert st.shape == off.shape
+    # The first chunks differ for any cache-aware encoder (the streaming path recomputes mel features per buffer, so the
+    # left edge sees different padding); judge the steady state. Before the fix this was ~0.22 everywhere, after it ~0.02.
+    tail = slice(3 * cs, None)
+    rel = ((st[tail] - off[tail]).norm() / off[tail].norm()).item()
+    assert (
+        rel < 0.06
+    ), f"streaming encode diverges from the chunk-limited offline pass (steady-state rel err {rel:.3g})"

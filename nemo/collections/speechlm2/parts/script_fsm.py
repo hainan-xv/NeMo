@@ -75,6 +75,14 @@ def streaming_encode_frames(model, audios: Tensor, audio_lens: Tensor, chunk_siz
     device = audios.device
     ref = model._embed_ref_tensor if hasattr(model, "_embed_ref_tensor") else next(model.perception.parameters())
 
+    # The cache-aware streaming config (per-chunk mel sizes, pre-encode cache, drop-extra) is derived from the encoder's
+    # look-ahead. encode_frames()/training leave att_context_size pinned for this chunk but never recompute that config,
+    # so without this the encoder streams with whatever look-ahead it was last set up for (a different chunk size or the
+    # checkpoint default) and the embeddings are garbage (WER 58 vs 6 on Gemma SCRIPT). The interleaved model does the
+    # same at the top of its generate().
+    model._set_encoder_att_context(chunk_size, recompute_streaming=True)
+    sc = model.perception.encoder.streaming_cfg
+
     cache_lc, cache_lt, cache_lcl = model.perception.get_initial_cache_state(
         batch_size=B, dtype=ref.dtype, device=device
     )
@@ -82,6 +90,12 @@ def streaming_encode_frames(model, audios: Tensor, audio_lens: Tensor, chunk_siz
 
     spf = model._samples_per_encoder_frame()
     chunk_samples = chunk_size * spf
+    # The streaming encoder's FIRST chunk is shorter than the later ones (sc.chunk_size[0] mel frames vs
+    # chunk_size * mel_per_frame; 8*cs-7 for the Nemotron encoder) because the conv front-end needs the first frames as
+    # left context. Feeding equal chunks would slide every chunk boundary right by that difference and misalign all
+    # later frames with the offline grid.
+    first_chunk = sc.chunk_size[0] if isinstance(sc.chunk_size, (list, tuple)) else sc.chunk_size
+    shift = max(0, (model._mel_frames_per_encoder_frame() * chunk_size - int(first_chunk)) * 160)
     n_samples = [int(x) for x in audio_lens.tolist()]
     # Frames the offline encoder would produce, so the two paths return the same
     # lengths and the caller cannot tell them apart structurally.
@@ -93,11 +107,12 @@ def streaming_encode_frames(model, audios: Tensor, audio_lens: Tensor, chunk_siz
     for k in range(max_chunks):
         wavs = []
         for b in range(B):
-            s = k * chunk_samples
-            e = min(s + chunk_samples, n_samples[b])
+            s = 0 if k == 0 else k * chunk_samples - shift
+            e = min((k + 1) * chunk_samples - shift, n_samples[b])
             w = audios[b, s:e] if e > s else audios.new_zeros(0)
-            if int(w.shape[0]) < chunk_samples:
-                w = F.pad(w, (0, chunk_samples - int(w.shape[0])))
+            want = chunk_samples - shift if k == 0 else chunk_samples
+            if int(w.shape[0]) < want:
+                w = F.pad(w, (0, want - int(w.shape[0])))
             wavs.append(w)
 
         # BatchedCacheFeatureBufferer keys its slots by stream_id, so it needs
