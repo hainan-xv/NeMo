@@ -1,10 +1,10 @@
 #!/bin/bash
 #SBATCH -A nemotron_speech_asr
-#SBATCH -p interactive
+#SBATCH -p batch
 #SBATCH -N 1
 #SBATCH --gpus-per-node=8
 #SBATCH --exclusive
-#SBATCH -t 03:55:00
+#SBATCH -t 04:00:00
 #SBATCH --time-min 02:00:00
 #SBATCH -J nemotron_speech_asr:oci-gemma4e2b-interleaved-heh-eval
 #SBATCH --overcommit
@@ -13,7 +13,7 @@
 #SBATCH --output=slurm_out/%x=%j --error=slurm_out/%x=%j
 # Open-ASR leaderboard eval (DFW harness, same scorer and DFW-copied cache as the DFW Gemma evals) of the colleague-style INTERLEAVED Gemma 4 E2B model (state machine) on OCI,
 # top-5 averaged in-job by the harness.   sbatch -J nemotron_speech_asr:oci-gemma4e2b-interleaved-heh-eval-c28 launch/oci_gemma4e2b_interleaved_hehsetup_eval.sh 28    # 14 | 28 | 42
-# Default partition is interactive (2-node cap per user); pass `-p batch -t 04:00:00` for fan-out. Later chunks of a model that is still
+# OCI has no interactive partition; batch. Later chunks of a model that is still
 # TRAINING should set CKPT=<exp>-averaged.ckpt (explicit CKPT disables averaging) so every chunk scores the same average.
 # Gemma 4 needs the transformers overlay (PYTHONPATH_PREFIX).
 set -euo pipefail
