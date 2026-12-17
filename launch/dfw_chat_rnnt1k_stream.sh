@@ -70,6 +70,8 @@ export PROJECT_NAME="${PROJECT_NAME:-SpeechlmCmp}"
 export EXP_NAME="${EXP_NAME:-chat_rnnt1k_stream_n2}"
 # 2 nodes: dfw_chat_train.sh defaults DESIGN_NODES to 4 and would rename the run ..._n2 otherwise.
 export DESIGN_NODES=2
+# Runs live under the hainanx entity (corporate token), like the Gemma runs; dfw_chat_train.sh would otherwise default to nvidia.
+export WANDB_ENTITY_NAME="${WANDB_ENTITY_NAME:-hainanx}"
 # x2 the YAML's [38,29,25,22,20,18,17,15,14,13,12,11,10,8,7,6,5,4] so 2 nodes keep the 4-node global batch.
 export BUCKET_BATCH_SIZE='[76,58,50,44,40,36,34,30,28,26,24,22,20,16,14,12,10,8]'
 
