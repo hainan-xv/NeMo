@@ -255,6 +255,11 @@ class ScriptSTTModelConfig(StreamingSTTModelConfig):
     # Run A: audio SKIPS layers [0, K) (hidden state passed through unchanged), so the projected encoder output enters
     # the residual stream at layer K. Needs modality_local_layers > 0 and modality_text_blind.
     audio_bypass_local: bool = False
+    # Run B': with modality_lora_rank > 0, audio SKIPS the first ``audio_skip_layers`` layers and only runs layers
+    # [audio_skip_layers, modality_local_layers) with the audio-only LoRA (0 = audio runs all of them, run B).
+    audio_skip_layers: int = 0
+    # Multiplier on the base LR for LoRA parameters (names containing 'lora'); 1 keeps a single LR.
+    lora_lr_mult: float = 1.0
     # Run B: LoRA of this rank on every target linear. In layers [0, K) it is applied at AUDIO positions only (text rows
     # stay bit-identical to the frozen LLM); in layers [K, N) it applies everywhere. 0 disables.
     modality_lora_rank: int = 0
@@ -649,10 +654,12 @@ class ScriptSTTModel(StreamingSTTModel):
                 lora_rank=lora_rank,
                 lora_alpha=float(getattr(self.core_cfg, "modality_lora_alpha", 0.0) or 0.0),
                 lora_targets=getattr(self.core_cfg, "modality_lora_targets", None),
+                skip_layers=int(getattr(self.core_cfg, "audio_skip_layers", 0) or 0),
             )
             logging.info(
-                "two-stream lower layers: K=%d bypass=%s lora_rank=%d (+%.1fM trainable LoRA params)",
+                "two-stream lower layers: K=%d skip=%d bypass=%s lora_rank=%d (+%.1fM trainable LoRA params)",
                 n_local,
+                self._modality.n_skip,
                 bypass,
                 lora_rank,
                 sum(p_.numel() for p_ in self._modality.parameters()) / 1e6,

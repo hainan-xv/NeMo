@@ -42,9 +42,9 @@ class _Holder:
     value = None
 
 
-def _install(model, kind, n_local=K, seed=1):
+def _install(model, kind, n_local=K, seed=1, skip=0):
     holder = _Holder()
-    kw = dict(bypass=True) if kind == "bypass" else dict(lora_rank=4, lora_alpha=8.0)
+    kw = dict(bypass=True) if kind == "bypass" else dict(lora_rank=4, lora_alpha=8.0, skip_layers=skip)
     ml = ModalityLayers(model.model.layers, n_local, mask_fn=lambda: holder.value, **kw)
     torch.manual_seed(seed)
     for p in ml.parameters():
@@ -506,3 +506,99 @@ def test_twins_share_the_frozen_weights_and_leave_the_model_unchanged():
     assert [k for k, _ in model.named_parameters() if "lora_" not in k] == before
     assert model.model.layers[0].self_attn.q_proj.__class__.__name__ == "Linear"  # original untouched
     assert len(model.model.layers) == 3 and not isinstance(model.model.norm, torch.nn.Identity)
+
+
+# ---------------------------------------------------------------------------
+# Run B': audio skips the first ``skip`` lower layers and runs only the last (n_local - skip) of them with LoRA
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def test_skip_layers_decode_matches_teacher_forced():
+    model = _tiny_qwen3()
+    H = model.config.hidden_size
+    ml, publish = _install(model, "lora", n_local=K, skip=1)
+    torch.manual_seed(5)
+    frames = torch.randn(6, H)
+    emitted, chunk_ids = batched_stream_decode_script(
+        llm=model,
+        embed_tokens=model.get_input_embeddings(),
+        instruction_ids_list=[INSTR],
+        frames_list=[frames],
+        chunk_size=2,
+        vision_start_id=VS,
+        vision_end_id=VE,
+        eot_id=EOT,
+        pad_id=0,
+        max_new_tokens=4,
+        return_chunk_ids=True,
+        modality_ctx=lambda q, k, v: ml.decode_context(publish, q, k, v, torch.float32),
+    )
+    per_chunk = [[] for _ in range(3)]
+    for tok, k in zip(emitted[0], chunk_ids[0]):
+        per_chunk[k].append(tok)
+    packed = build_packed_chunk_example(
+        INSTR, [ChunkSpec(audio_len=2, target_ids=t) for t in per_chunk], VS, VE, EOT, supervise_eot=False
+    )
+    logits = _forward(model, ml, publish, packed, _embeds(model, packed, frames))
+    sup = (packed.target_ids != IGNORE_INDEX).nonzero(as_tuple=True)[0]
+    assert sup.numel() > 0
+    torch.testing.assert_close(logits[sup].argmax(-1), packed.target_ids[sup])
+
+
+@torch.no_grad()
+def test_skip_layers_bypass_then_lora_then_shared():
+    model = _tiny_qwen3()
+    H = model.config.hidden_size
+    ml, publish = _install(model, "lora", n_local=K, skip=1)
+    layers = model.model.layers
+    # no LoRA exists in the skipped layer; the audio-only layer and the shared top layer both have one
+    assert not hasattr(layers[0].self_attn, "lora_q_proj")
+    assert hasattr(layers[1].self_attn, "lora_q_proj") and hasattr(layers[2].self_attn, "lora_q_proj")
+    packed = _packed()
+    emb = _embeds(model, packed, torch.randn(int(packed.audio_frame_index.max()) + 1, H))
+    out = {}
+    hs = [
+        layers[i].register_forward_hook(
+            lambda m, a, kw, o, i=i: out.__setitem__(i, (o[0] if isinstance(o, tuple) else o)), with_kwargs=True
+        )
+        for i in range(3)
+    ]
+    _forward(model, ml, publish, packed, emb)
+    for h in hs:
+        h.remove()
+    aud = packed.is_audio
+    torch.testing.assert_close(out[0][0][aud], emb[aud])  # skipped: audio is exactly the embedding
+    assert (out[1][0][aud] - emb[aud]).abs().max() > 1e-4  # the audio-only layer ran
+
+
+def test_skip_layers_guards():
+    model = _tiny_qwen3()
+    with pytest.raises(ValueError, match="skip_layers"):
+        ModalityLayers(model.model.layers, K, mask_fn=lambda: None, lora_rank=2, skip_layers=K)  # nothing left to run
+    with pytest.raises(ValueError, match="skip_layers"):
+        ModalityLayers(model.model.layers, K, mask_fn=lambda: None, bypass=True, skip_layers=1)
+
+
+def test_lora_lr_group_scales_only_lora_parameters():
+    import types
+
+    from nemo.collections.speechlm2.parts.optim_setup import _with_lora_lr_group
+
+    class M(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = torch.nn.Linear(4, 4)
+            self.audio_tower_lora = torch.nn.ModuleList([torch.nn.Linear(4, 2)])
+
+    m = M()
+    m.cfg = types.SimpleNamespace(optimizer=types.SimpleNamespace(lr=1e-4))
+    groups = _with_lora_lr_group(m, list(m.parameters()), 10.0)
+    assert len(groups) == 2 and "lr" not in groups[0] and groups[1]["lr"] == pytest.approx(1e-3)
+    assert len(groups[0]["params"]) == 2 and len(groups[1]["params"]) == 2
+    opt = torch.optim.AdamW(groups, lr=1e-4)
+    assert [g["lr"] for g in opt.param_groups] == [pytest.approx(1e-4), pytest.approx(1e-3)]
+    m.proj = None
+    m.audio_tower_lora = None
+    with pytest.raises(ValueError, match="lora"):
+        _with_lora_lr_group(m, [torch.nn.Parameter(torch.zeros(1))], 10.0)

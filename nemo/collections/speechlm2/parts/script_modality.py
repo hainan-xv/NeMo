@@ -122,20 +122,29 @@ class ModalityLayers:
         lora_rank: int = 0,
         lora_alpha: float = 0.0,
         lora_targets: Optional[Sequence[str]] = None,
+        skip_layers: int = 0,
     ):
         layers = list(layers)
         if not 0 < n_local <= len(layers):
             raise ValueError(f"n_local={n_local} must be in 1..{len(layers)}")
         if not bypass and lora_rank <= 0:
             raise ValueError("ModalityLayers needs bypass or lora_rank > 0; it would otherwise install nothing")
+        if skip_layers and (bypass or lora_rank <= 0 or not 0 < skip_layers < n_local):
+            raise ValueError(
+                "skip_layers needs lora_rank > 0, no full bypass, and 0 < skip_layers < n_local "
+                f"(got skip_layers={skip_layers}, n_local={n_local}, bypass={bypass}, lora_rank={lora_rank})"
+            )
+        # Audio rows skip layers [0, n_skip): all of the lower layers (bypass) or the first ``skip_layers`` of them.
+        n_skip = n_local if bypass else int(skip_layers)
+        self.n_skip = n_skip
         self.layers = layers
         self.n_local = n_local
         self.mask_fn = mask_fn
         self.bypass = bypass
         self.lora_rank = int(lora_rank)
         self.handles: List = []
-        if bypass:
-            for lyr in layers[:n_local]:
+        if n_skip:
+            for lyr in layers[:n_skip]:
                 self.handles.append(lyr.register_forward_hook(self._bypass_hook, with_kwargs=True))
         if lora_rank > 0:
             targets = tuple(lora_targets or DEFAULT_LORA_TARGETS)
@@ -144,6 +153,8 @@ class ModalityLayers:
                 raise ValueError(f"unknown LoRA targets {sorted(unknown)}; choose from {DEFAULT_LORA_TARGETS}")
             alpha = float(lora_alpha) if lora_alpha else 2.0 * lora_rank
             for i, lyr in enumerate(layers):
+                if i < n_skip:
+                    continue  # audio rows skip this layer, so a LoRA here would never be used
                 for name in targets:
                     parent = lyr.self_attn if name in ATTN_TARGETS else lyr.mlp
                     base = getattr(parent, name)

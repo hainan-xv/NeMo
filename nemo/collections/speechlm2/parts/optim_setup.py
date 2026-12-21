@@ -57,6 +57,9 @@ def configure_optimizers(model: LightningModule):
         exclude_patterns=model.cfg.get("freeze_params", []),
         keep_patterns=model.cfg.get("prevent_freeze_params", []),
     )
+    lora_mult = float(model.cfg.get("lora_lr_mult", 1.0) or 1.0)
+    if lora_mult != 1.0:
+        parameters = _with_lora_lr_group(model, parameters, lora_mult)
     optimizer = safe_instantiate(model.cfg.optimizer, parameters, _convert_='all')
     patch_flashoptim_uneven_shard_support(optimizer)
     ans = {"optimizer": optimizer}
@@ -64,6 +67,29 @@ def configure_optimizers(model: LightningModule):
         lr_scheduler = safe_instantiate(model.cfg.lr_scheduler, optimizer)
         ans["lr_scheduler"] = {"scheduler": lr_scheduler, "interval": "step", "frequency": 1}
     return ans
+
+
+def _with_lora_lr_group(model: LightningModule, parameters, mult: float):
+    """Split ``parameters`` into (everything else, LoRA parameters at ``mult`` x the base LR).
+
+    LoRA parameters are the ones whose name contains ``lora``. The LR schedulers scale each group from its own
+    starting LR, so warmup and decay keep the same shape for both groups.
+    """
+    names = {id(p): n for n, p in model.named_parameters()}
+    lora, other = [], []
+    for p in parameters:
+        (lora if "lora" in names.get(id(p), "") else other).append(p)
+    if not lora:
+        raise ValueError("lora_lr_mult is set but no trainable parameter has 'lora' in its name")
+    base_lr = float(model.cfg.optimizer.lr)
+    logging.info(
+        "optimizer: %d LoRA tensors at %.2gx the base LR (%.3g); %d other tensors at the base LR",
+        len(lora),
+        mult,
+        base_lr * mult,
+        len(other),
+    )
+    return [{"params": other}, {"params": lora, "lr": base_lr * mult}]
 
 
 def configure_optimizers_exclude_norm_from_wd(model: LightningModule):
