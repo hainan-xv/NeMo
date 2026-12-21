@@ -258,6 +258,9 @@ class ScriptSTTModelConfig(StreamingSTTModelConfig):
     # Run B': with modality_lora_rank > 0, audio SKIPS the first ``audio_skip_layers`` layers and only runs layers
     # [audio_skip_layers, modality_local_layers) with the audio-only LoRA (0 = audio runs all of them, run B).
     audio_skip_layers: int = 0
+    # Run B'': False = the LoRA lives ONLY on the audio stream's layers [audio_skip_layers, K); the shared top layers
+    # get no LoRA (pair with train_top_layers=N-K to train them directly, as run A does).
+    modality_lora_top: bool = True
     # Multiplier on the base LR for LoRA parameters (names containing 'lora'); 1 keeps a single LR.
     lora_lr_mult: float = 1.0
     # Run B: LoRA of this rank on every target linear. In layers [0, K) it is applied at AUDIO positions only (text rows
@@ -578,92 +581,7 @@ class ScriptSTTModel(StreamingSTTModel):
                 / 1e6,
             )
 
-        self._modality = None
-        self._text_blind = bool(getattr(self.core_cfg, "modality_text_blind", False))
-        bypass = bool(getattr(self.core_cfg, "audio_bypass_local", False))
-        lora_rank = int(getattr(self.core_cfg, "modality_lora_rank", 0) or 0)
-        n_top = int(getattr(self.core_cfg, "train_top_layers", -1))
-        self._tower = None
-        whole = bool(getattr(self.core_cfg, "audio_whole_sequence", False))
-        if whole:
-            if bypass or lora_rank <= 0 or not self._text_blind:
-                raise ValueError(
-                    "audio_whole_sequence needs modality_lora_rank > 0, modality_text_blind and no bypass"
-                )
-            if str(self.core_cfg.attn_backend or "dense").lower() != "dense":
-                raise ValueError("audio_whole_sequence is implemented for attn_backend='dense' only")
-            if str(self.core_cfg.loss_type or "forced").lower() != "forced" or getattr(
-                self.core_cfg, "twod_layout", False
-            ):
-                raise ValueError("audio_whole_sequence needs the flat layout and forced loss")
-            if int(getattr(self.core_cfg, "audio_history_chunks", 0) or 0) != 0 or int(
-                getattr(self.core_cfg, "audio_window_frames", 0) or 0
-            ):
-                raise ValueError("audio_whole_sequence needs audio_history_chunks=0 and no fixed audio window")
-            if self.core_cfg.train_mask_modes:
-                raise ValueError("audio_whole_sequence does not support train_mask_modes")
-        if self._text_blind or bypass or lora_rank > 0:
-            if n_local <= 0:
-                raise ValueError(
-                    "modality_text_blind / audio_bypass_local / modality_lora_rank need modality_local_layers > 0"
-                )
-            if not self._text_blind:
-                raise ValueError("audio_bypass_local / modality_lora_rank require modality_text_blind=true")
-            if bypass and lora_rank > 0:
-                raise ValueError("audio_bypass_local and modality_lora_rank are separate arms; set only one")
-            if str(self.core_cfg.attn_backend or "dense").lower() not in ("flex", "dense"):
-                raise ValueError("modality_text_blind is implemented for attn_backend='flex' and 'dense' only")
-            if getattr(self.core_cfg, "twod_layout", False) or getattr(self.core_cfg, "bidirectional_audio", False):
-                raise ValueError("modality_text_blind does not support twod_layout or bidirectional_audio")
-        if n_top >= 0:
-            from nemo.collections.speechlm2.parts.script_modality import freeze_all_but_top_layers
-
-            _llm = self.llm.get_base_model() if hasattr(self.llm, "get_base_model") else self.llm
-            freeze_all_but_top_layers(_llm.model if hasattr(_llm, "model") else _llm, self._llm_core_layers(), n_top)
-            logging.info(
-                "train_top_layers=%d: LLM body frozen except the last %d layers and the final norm", n_top, n_top
-            )
-        if whole:
-            from nemo.collections.speechlm2.parts.script_modality import TwoTower
-
-            _llm = self.llm.get_base_model() if hasattr(self.llm, "get_base_model") else self.llm
-            self._tower = TwoTower(
-                _llm,
-                self._llm_core_layers(),
-                n_local,
-                lora_rank,
-                lora_alpha=float(getattr(self.core_cfg, "modality_lora_alpha", 0.0) or 0.0),
-                lora_targets=getattr(self.core_cfg, "modality_lora_targets", None),
-            )
-            # registered so the optimizer, DDP and checkpoints see the audio stream's LoRA
-            self.audio_tower_lora = self._tower.lower_lora
-            logging.info(
-                "audio_whole_sequence: K=%d, audio stream = one causal sequence per utterance, LoRA r=%d (+%.1fM params)",
-                n_local,
-                lora_rank,
-                sum(p_.numel() for p_ in self._tower.parameters()) / 1e6,
-            )
-        elif bypass or lora_rank > 0:
-            from nemo.collections.speechlm2.parts.script_modality import ModalityLayers
-
-            self._modality = ModalityLayers(
-                self._llm_core_layers(),
-                n_local,
-                mask_fn=lambda: self._cur_is_audio,
-                bypass=bypass,
-                lora_rank=lora_rank,
-                lora_alpha=float(getattr(self.core_cfg, "modality_lora_alpha", 0.0) or 0.0),
-                lora_targets=getattr(self.core_cfg, "modality_lora_targets", None),
-                skip_layers=int(getattr(self.core_cfg, "audio_skip_layers", 0) or 0),
-            )
-            logging.info(
-                "two-stream lower layers: K=%d skip=%d bypass=%s lora_rank=%d (+%.1fM trainable LoRA params)",
-                n_local,
-                self._modality.n_skip,
-                bypass,
-                lora_rank,
-                sum(p_.numel() for p_ in self._modality.parameters()) / 1e6,
-            )
+        self._setup_modality_layers(n_local)
         # (attn_implementation, plan) the last training forward ran under, so the
         # activation-checkpoint recompute in backward() can re-enter the same one.
         self._train_attn_ctx = None
@@ -1075,6 +993,139 @@ class ScriptSTTModel(StreamingSTTModel):
             yield
         finally:
             self._cur_is_audio = prev
+
+    def _training_llm_out(self, batch: ScriptBatch):
+        """The LLM forward of one flat-layout training batch: embeddings -> masks -> (two-stream) layers -> logits."""
+        if getattr(self, "_tower", None) is not None:
+            out = self._tower_training_forward(batch)
+        else:
+            input_embeds = self._script_input_embeds(batch)
+            impl, mask = self._training_attention(batch, input_embeds.dtype)
+            plan = getattr(batch, "attn_plan", None)
+            if self._attn_backend == "script" and plan is None:
+                # The structured backend needs the plan to know the block layout; with
+                # none active it falls through to plain SDPA, which is BOTH causal and
+                # blind to the cross-branch rule the whole design rests on. Refuse
+                # rather than train a silently different model.
+                raise ValueError(
+                    "attn_backend='script' but the batch carries no attn_plan, so the structured "
+                    "kernel would fall back to unmasked SDPA -- branches would attend each other. "
+                    "Use attn_backend='dense' or 'flex', or populate batch.attn_plan via "
+                    "script_attention.build_attention_plan()."
+                )
+            if plan is not None and self._bidirectional_audio:
+                plan = replace(plan, bidirectional_audio=True)
+            # Activation checkpointing recomputes this forward during backward(), by
+            # which time the context manager below has already restored the previous
+            # implementation. The recompute would then run under a DIFFERENT attention
+            # backend than the forward -- torch compares the saved tensors' metadata and
+            # raises CheckpointError (or, with flex, the BlockMask reaches SDPA and dies
+            # on .ndim). Record what this step trained under so backward() can re-enter it.
+            self._train_attn_ctx = (impl, plan if self._attn_backend == "script" else None)
+            with (
+                self._attn_implementation(impl),
+                _maybe_plan(plan if self._attn_backend == "script" else None),
+                self._per_layer_masks(mask),
+                self._modality_mask_published(batch),
+            ):
+                out = self._llm_forward(
+                    inputs_embeds=input_embeds,
+                    attention_mask=_top_level_mask(mask),
+                    position_ids=batch.position_ids,
+                    use_cache=False,
+                    return_dict=True,
+                )
+        return out
+
+    def _setup_modality_layers(self, n_local: int) -> None:
+        """Install the two-stream lower layers the config asks for (text-blind, bypass, audio LoRA, whole-sequence)."""
+        self._modality = None
+        self._text_blind = bool(getattr(self.core_cfg, "modality_text_blind", False))
+        bypass = bool(getattr(self.core_cfg, "audio_bypass_local", False))
+        lora_rank = int(getattr(self.core_cfg, "modality_lora_rank", 0) or 0)
+        n_top = int(getattr(self.core_cfg, "train_top_layers", -1))
+        self._tower = None
+        whole = bool(getattr(self.core_cfg, "audio_whole_sequence", False))
+        if whole:
+            if bypass or lora_rank <= 0 or not self._text_blind:
+                raise ValueError(
+                    "audio_whole_sequence needs modality_lora_rank > 0, modality_text_blind and no bypass"
+                )
+            if str(self.core_cfg.attn_backend or "dense").lower() != "dense":
+                raise ValueError("audio_whole_sequence is implemented for attn_backend='dense' only")
+            if str(self.core_cfg.loss_type or "forced").lower() != "forced" or getattr(
+                self.core_cfg, "twod_layout", False
+            ):
+                raise ValueError("audio_whole_sequence needs the flat layout and forced loss")
+            if int(getattr(self.core_cfg, "audio_history_chunks", 0) or 0) != 0 or int(
+                getattr(self.core_cfg, "audio_window_frames", 0) or 0
+            ):
+                raise ValueError("audio_whole_sequence needs audio_history_chunks=0 and no fixed audio window")
+            if self.core_cfg.train_mask_modes:
+                raise ValueError("audio_whole_sequence does not support train_mask_modes")
+        if self._text_blind or bypass or lora_rank > 0:
+            if n_local <= 0:
+                raise ValueError(
+                    "modality_text_blind / audio_bypass_local / modality_lora_rank need modality_local_layers > 0"
+                )
+            if not self._text_blind:
+                raise ValueError("audio_bypass_local / modality_lora_rank require modality_text_blind=true")
+            if bypass and lora_rank > 0:
+                raise ValueError("audio_bypass_local and modality_lora_rank are separate arms; set only one")
+            if str(self.core_cfg.attn_backend or "dense").lower() not in ("flex", "dense"):
+                raise ValueError("modality_text_blind is implemented for attn_backend='flex' and 'dense' only")
+            if getattr(self.core_cfg, "twod_layout", False) or getattr(self.core_cfg, "bidirectional_audio", False):
+                raise ValueError("modality_text_blind does not support twod_layout or bidirectional_audio")
+        if n_top >= 0:
+            from nemo.collections.speechlm2.parts.script_modality import freeze_all_but_top_layers
+
+            _llm = self.llm.get_base_model() if hasattr(self.llm, "get_base_model") else self.llm
+            freeze_all_but_top_layers(_llm.model if hasattr(_llm, "model") else _llm, self._llm_core_layers(), n_top)
+            logging.info(
+                "train_top_layers=%d: LLM body frozen except the last %d layers and the final norm", n_top, n_top
+            )
+        if whole:
+            from nemo.collections.speechlm2.parts.script_modality import TwoTower
+
+            _llm = self.llm.get_base_model() if hasattr(self.llm, "get_base_model") else self.llm
+            self._tower = TwoTower(
+                _llm,
+                self._llm_core_layers(),
+                n_local,
+                lora_rank,
+                lora_alpha=float(getattr(self.core_cfg, "modality_lora_alpha", 0.0) or 0.0),
+                lora_targets=getattr(self.core_cfg, "modality_lora_targets", None),
+            )
+            # registered so the optimizer, DDP and checkpoints see the audio stream's LoRA
+            self.audio_tower_lora = self._tower.lower_lora
+            logging.info(
+                "audio_whole_sequence: K=%d, audio stream = one causal sequence per utterance, LoRA r=%d (+%.1fM params)",
+                n_local,
+                lora_rank,
+                sum(p_.numel() for p_ in self._tower.parameters()) / 1e6,
+            )
+        elif bypass or lora_rank > 0:
+            from nemo.collections.speechlm2.parts.script_modality import ModalityLayers
+
+            self._modality = ModalityLayers(
+                self._llm_core_layers(),
+                n_local,
+                mask_fn=lambda: self._cur_is_audio,
+                bypass=bypass,
+                lora_rank=lora_rank,
+                lora_alpha=float(getattr(self.core_cfg, "modality_lora_alpha", 0.0) or 0.0),
+                lora_targets=getattr(self.core_cfg, "modality_lora_targets", None),
+                skip_layers=int(getattr(self.core_cfg, "audio_skip_layers", 0) or 0),
+                lora_top=bool(getattr(self.core_cfg, "modality_lora_top", True)),
+            )
+            logging.info(
+                "two-stream lower layers: K=%d skip=%d bypass=%s lora_rank=%d (+%.1fM trainable LoRA params)",
+                n_local,
+                self._modality.n_skip,
+                bypass,
+                lora_rank,
+                sum(p_.numel() for p_ in self._modality.parameters()) / 1e6,
+            )
 
     def _tower_training_forward(self, batch: ScriptBatch):
         """Run c: audio as one causal stream per utterance and text as a compact stream, merged at layer K."""
@@ -2313,45 +2364,7 @@ class ScriptSTTModel(StreamingSTTModel):
         if self._twod_layout:
             return self._twod_training_step(batch, batch_idx)
 
-        if getattr(self, "_tower", None) is not None:
-            out = self._tower_training_forward(batch)
-        else:
-            input_embeds = self._script_input_embeds(batch)
-            impl, mask = self._training_attention(batch, input_embeds.dtype)
-            plan = getattr(batch, "attn_plan", None)
-            if self._attn_backend == "script" and plan is None:
-                # The structured backend needs the plan to know the block layout; with
-                # none active it falls through to plain SDPA, which is BOTH causal and
-                # blind to the cross-branch rule the whole design rests on. Refuse
-                # rather than train a silently different model.
-                raise ValueError(
-                    "attn_backend='script' but the batch carries no attn_plan, so the structured "
-                    "kernel would fall back to unmasked SDPA -- branches would attend each other. "
-                    "Use attn_backend='dense' or 'flex', or populate batch.attn_plan via "
-                    "script_attention.build_attention_plan()."
-                )
-            if plan is not None and self._bidirectional_audio:
-                plan = replace(plan, bidirectional_audio=True)
-            # Activation checkpointing recomputes this forward during backward(), by
-            # which time the context manager below has already restored the previous
-            # implementation. The recompute would then run under a DIFFERENT attention
-            # backend than the forward -- torch compares the saved tensors' metadata and
-            # raises CheckpointError (or, with flex, the BlockMask reaches SDPA and dies
-            # on .ndim). Record what this step trained under so backward() can re-enter it.
-            self._train_attn_ctx = (impl, plan if self._attn_backend == "script" else None)
-            with (
-                self._attn_implementation(impl),
-                _maybe_plan(plan if self._attn_backend == "script" else None),
-                self._per_layer_masks(mask),
-                self._modality_mask_published(batch),
-            ):
-                out = self._llm_forward(
-                    inputs_embeds=input_embeds,
-                    attention_mask=_top_level_mask(mask),
-                    position_ids=batch.position_ids,
-                    use_cache=False,
-                    return_dict=True,
-                )
+        out = self._training_llm_out(batch)
         logits = out["logits"]  # (B, T, V)
 
         target_ids = batch.target_tokens

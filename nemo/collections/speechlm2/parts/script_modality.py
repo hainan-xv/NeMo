@@ -123,6 +123,7 @@ class ModalityLayers:
         lora_alpha: float = 0.0,
         lora_targets: Optional[Sequence[str]] = None,
         skip_layers: int = 0,
+        lora_top: bool = True,
     ):
         layers = list(layers)
         if not 0 < n_local <= len(layers):
@@ -155,6 +156,8 @@ class ModalityLayers:
             for i, lyr in enumerate(layers):
                 if i < n_skip:
                     continue  # audio rows skip this layer, so a LoRA here would never be used
+                if i >= n_local and not lora_top:
+                    continue  # shared top layers are trained directly (or frozen), not adapted
                 for name in targets:
                     parent = lyr.self_attn if name in ATTN_TARGETS else lyr.mlp
                     base = getattr(parent, name)
