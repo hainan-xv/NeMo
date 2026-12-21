@@ -25,7 +25,8 @@
 #   * warm start from the base run's 5-checkpoint average (steps 26k/58k/60k/62k/64k; weights-only, 10 GB, the model
 #     that was evaluated). It lives in an eval snapshot dir, so it is safe from checkpoint rotation.
 #     The compressor is new, so it is reported missing and starts at its zero-init (= masked mean of the window).
-#   * WANDB entity pinned to nvidia.
+#   * WANDB entity pinned to hainanx. (The first attempt, EXP_NAME qwen4b_stream_c14_compress_dfw, logged to the nvidia
+#     entity by mistake; this is its relaunch under a fresh name so it cannot resume that run's directory.)
 # Flat layout + forced loss only. Compare against the base run at chunk 14, not against its multi-chunk average.
 # ----------------------------------------------------------------------------
 
@@ -46,7 +47,7 @@ PROJECT_NAME="${PROJECT_NAME:-SpeechlmScript2}"
 
 CONFIG_PATH=/code/examples/speechlm2/conf
 CONFIG_NAME="${CONFIG_NAME:-cmp_script_distil_compress}"
-EXP_NAME="${EXP_NAME:-qwen4b_stream_c14_compress_dfw}"
+EXP_NAME="${EXP_NAME:-qwen4b_stream_c14_compress_dfw_v2}"
 
 MAX_STEPS="${MAX_STEPS:-500000}"
 LR="${LR:-1e-4}"
@@ -122,7 +123,7 @@ read_required_token() {
     tr -d '\r\n' < "$path"
 }
 WANDB="$(read_required_token "$HOME/.wandb_token")"
-WANDB_ENTITY_NAME="${WANDB_ENTITY_NAME:-nvidia}"
+WANDB_ENTITY_NAME="${WANDB_ENTITY_NAME:-hainanx}"
 HF_TOKEN="$(read_required_token "$HOME/.hf_token")"
 
 LHOTSE_RND_SEED="${1:-42}"
