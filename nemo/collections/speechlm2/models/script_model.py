@@ -248,6 +248,21 @@ class ScriptSTTModelConfig(StreamingSTTModelConfig):
     # by wrapping q_proj: wrapping would rename q_proj.weight to q_proj.text.weight and
     # silently break the 317-tensor warm start, since init_from_ckpt matches by key.
     modality_specific_qkv: bool = False
+    # TEXT-BLIND LOWER LAYERS. With modality_local_layers=K, ALSO stop text queries (the spine and each branch's
+    # <vs>/<ve>/span tokens) from reading audio keys in layers [0, K). Together with the audio rule above the two
+    # modalities are then fully disjoint streams below layer K and meet only from layer K on. Flex and dense backends.
+    modality_text_blind: bool = False
+    # Run A: audio SKIPS layers [0, K) (hidden state passed through unchanged), so the projected encoder output enters
+    # the residual stream at layer K. Needs modality_local_layers > 0 and modality_text_blind.
+    audio_bypass_local: bool = False
+    # Run B: LoRA of this rank on every target linear. In layers [0, K) it is applied at AUDIO positions only (text rows
+    # stay bit-identical to the frozen LLM); in layers [K, N) it applies everywhere. 0 disables.
+    modality_lora_rank: int = 0
+    modality_lora_alpha: float = 0.0
+    modality_lora_targets: Optional[List[str]] = None
+    # If >= 0: freeze the whole LLM body, then re-enable ONLY the last N decoder layers and the final norm. (LoRA
+    # parameters are created afterwards and stay trainable.) -1 leaves the freeze flags alone.
+    train_top_layers: int = -1
     prompt_control: bool = False
     # Whether the instruction NAMES the chunk size. Must match the training
     # dataset's data.dataset.prompt_include_chunk_size -- a mismatch decodes
@@ -543,6 +558,52 @@ class ScriptSTTModel(StreamingSTTModel):
                 )
                 / 1e6,
             )
+
+        self._modality = None
+        self._text_blind = bool(getattr(self.core_cfg, "modality_text_blind", False))
+        bypass = bool(getattr(self.core_cfg, "audio_bypass_local", False))
+        lora_rank = int(getattr(self.core_cfg, "modality_lora_rank", 0) or 0)
+        n_top = int(getattr(self.core_cfg, "train_top_layers", -1))
+        if self._text_blind or bypass or lora_rank > 0:
+            if n_local <= 0:
+                raise ValueError(
+                    "modality_text_blind / audio_bypass_local / modality_lora_rank need modality_local_layers > 0"
+                )
+            if not self._text_blind:
+                raise ValueError("audio_bypass_local / modality_lora_rank require modality_text_blind=true")
+            if bypass and lora_rank > 0:
+                raise ValueError("audio_bypass_local and modality_lora_rank are separate arms; set only one")
+            if str(self.core_cfg.attn_backend or "dense").lower() not in ("flex", "dense"):
+                raise ValueError("modality_text_blind is implemented for attn_backend='flex' and 'dense' only")
+            if getattr(self.core_cfg, "twod_layout", False) or getattr(self.core_cfg, "bidirectional_audio", False):
+                raise ValueError("modality_text_blind does not support twod_layout or bidirectional_audio")
+        if n_top >= 0:
+            from nemo.collections.speechlm2.parts.script_modality import freeze_all_but_top_layers
+
+            _llm = self.llm.get_base_model() if hasattr(self.llm, "get_base_model") else self.llm
+            freeze_all_but_top_layers(_llm.model if hasattr(_llm, "model") else _llm, self._llm_core_layers(), n_top)
+            logging.info(
+                "train_top_layers=%d: LLM body frozen except the last %d layers and the final norm", n_top, n_top
+            )
+        if bypass or lora_rank > 0:
+            from nemo.collections.speechlm2.parts.script_modality import ModalityLayers
+
+            self._modality = ModalityLayers(
+                self._llm_core_layers(),
+                n_local,
+                mask_fn=lambda: self._cur_is_audio,
+                bypass=bypass,
+                lora_rank=lora_rank,
+                lora_alpha=float(getattr(self.core_cfg, "modality_lora_alpha", 0.0) or 0.0),
+                lora_targets=getattr(self.core_cfg, "modality_lora_targets", None),
+            )
+            logging.info(
+                "two-stream lower layers: K=%d bypass=%s lora_rank=%d (+%.1fM trainable LoRA params)",
+                n_local,
+                bypass,
+                lora_rank,
+                sum(p_.numel() for p_ in self._modality.parameters()) / 1e6,
+            )
         # (attn_implementation, plan) the last training forward ran under, so the
         # activation-checkpoint recompute in backward() can re-enter the same one.
         self._train_attn_ctx = None
@@ -782,7 +843,7 @@ class ScriptSTTModel(StreamingSTTModel):
                 llm.set_attn_implementation(prev)
 
     @staticmethod
-    def _script_mask_mod_local(batch: ScriptBatch, bidirectional_audio: bool = False):
+    def _script_mask_mod_local(batch: ScriptBatch, bidirectional_audio: bool = False, text_blind: bool = False):
         """The SCRIPT rule with audio confined to its OWN modality.
 
         Identical to :meth:`_script_mask_mod` except that an AUDIO query may only
@@ -826,6 +887,9 @@ class ScriptSTTModel(StreamingSTTModel):
             # Everything else keeps the ordinary SCRIPT rule.
             own = same_branch & causal
             other_rule = (q_spine & k_spine & causal) | ((~q_spine) & k_spine & (kp < pref[b, q])) | own
+            if text_blind:
+                # Fully disjoint streams: a text query never reads an audio key.
+                other_rule = other_rule & (~aud[b, kv])
             return ((q_aud & audio_rule) | ((~q_aud) & other_rule)) & val[b, kv]
 
         return mask_mod
@@ -952,6 +1016,22 @@ class ScriptSTTModel(StreamingSTTModel):
         finally:
             self._cur_is_audio = prev
 
+    def _modality_decode_ctx(self, q_audio: Tensor, k_audio: Tensor, k_valid: Tensor):
+        """Context for ONE decoder LLM call under text-blind lower layers (see parts/script_modality.py).
+
+        Publishes which query rows are audio and gives layers [0, K) the disjoint-stream mask. With text_blind
+        but no bypass/LoRA (a pure mask arm) there is nothing to publish, only the mask to swap.
+        """
+        dtype = self._embed_tokens(torch.zeros(1, 1, dtype=torch.long, device=q_audio.device)).dtype
+        if self._modality is not None:
+            return self._modality.decode_context(self._publish_is_audio, q_audio, k_audio, k_valid, dtype)
+        from nemo.collections.speechlm2.parts.script_modality import ModalityLayers, local_additive_mask
+
+        helper = ModalityLayers.__new__(ModalityLayers)
+        helper.layers = list(self._llm_core_layers())
+        helper.n_local = int(self.core_cfg.modality_local_layers)
+        return helper.local_mask(local_additive_mask(q_audio, k_audio, k_valid, dtype))
+
     @contextmanager
     def _modality_mask_published(self, batch: ScriptBatch):
         """Expose ``batch.is_audio`` to the audio q/k/v hooks for one forward.
@@ -960,7 +1040,7 @@ class ScriptSTTModel(StreamingSTTModel):
         the hooks treat None as 'shared projections', so a decode path that never sets
         it behaves exactly like modality_specific_qkv=False.
         """
-        if not bool(getattr(self.core_cfg, "modality_specific_qkv", False)):
+        if not (bool(getattr(self.core_cfg, "modality_specific_qkv", False)) or self._modality is not None):
             yield
             return
         if batch.is_audio is None:
@@ -1001,7 +1081,7 @@ class ScriptSTTModel(StreamingSTTModel):
             n_local = int(getattr(self.core_cfg, "modality_local_layers", 0) or 0)
             if n_local > 0:
                 local_mask = create_block_mask(
-                    self._script_mask_mod_local(batch, self._bidirectional_audio),
+                    self._script_mask_mod_local(batch, self._bidirectional_audio, getattr(self, "_text_blind", False)),
                     B=B,
                     H=None,
                     Q_LEN=T,
@@ -1020,7 +1100,7 @@ class ScriptSTTModel(StreamingSTTModel):
             prefix_len = batch.prefix_len
         if mode == "no_audio" and batch.is_audio is None:
             raise ValueError("train mask mode 'no_audio' needs ScriptBatch.is_audio, and it is None")
-        return "eager", build_script_mask(
+        full = build_script_mask(
             batch.seg_ids,
             batch.order_ids,
             prefix_len,
@@ -1030,6 +1110,22 @@ class ScriptSTTModel(StreamingSTTModel):
             text_only=(mode == "no_audio"),
             bidirectional_audio=self._bidirectional_audio,
         )
+        if getattr(self, "_text_blind", False):
+            if mode != "normal" or batch.is_audio is None:
+                raise ValueError("modality_text_blind needs ScriptBatch.is_audio and the 'normal' train mask mode")
+            # Layers [0, K): the two modalities are disjoint streams. Swapped in by _per_layer_masks().
+            local = build_script_mask(
+                batch.seg_ids,
+                batch.order_ids,
+                prefix_len,
+                batch.valid,
+                dtype,
+                is_audio=batch.is_audio,
+                text_only=True,
+                bidirectional_audio=False,
+            )
+            return "eager", (local, full)
+        return "eager", full
 
     # ------------------------------------------------------------------
     # 2-D layout: spine forwarded once, branches on a batch axis
@@ -2605,6 +2701,8 @@ class ScriptSTTModel(StreamingSTTModel):
         self._reject_fsm_with_bidirectional_audio(state_machine)
         if state_machine and self._compress_audio:
             raise ValueError("compress_audio is not supported by the state-machine decoder")
+        if state_machine and self._text_blind:
+            raise ValueError("modality_text_blind is not supported by the state-machine decoder")
         decode_fn = fsm_stream_decode_script if state_machine else batched_stream_decode_script
         if chat_fusion is not None and state_machine:
             # The FSM decoder has its own emission logic and no fusion hook, so it
@@ -2647,6 +2745,7 @@ class ScriptSTTModel(StreamingSTTModel):
             max_history_tokens=max_history_tokens,
             chat_fusion=chat_fusion,
             **({"window_compressor": self._window_compressor_fn()} if self._compress_audio else {}),
+            **({"modality_ctx": self._modality_decode_ctx} if self._text_blind else {}),
             fusion_lam=fusion_lam,
             fusion_margin_threshold=fusion_margin_threshold,
             fusion_stats=fusion_stats,

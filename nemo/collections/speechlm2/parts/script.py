@@ -53,8 +53,9 @@ unit-tested in isolation.
 import bisect
 import math
 import random
+from contextlib import nullcontext
 from dataclasses import dataclass, field
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, ContextManager, List, Optional, Sequence
 
 import torch
 from torch import Tensor
@@ -1462,6 +1463,7 @@ def batched_stream_decode_script(
     fusion_skip_threshold: float = float("inf"),
     fusion_skipped=None,
     rolling_history_tokens: int = 0,
+    modality_ctx: Optional[Callable[[Tensor, Tensor, Tensor], ContextManager]] = None,
 ):
     """Batched greedy SCRIPT decode for ``B`` utterances at once.
 
@@ -1502,6 +1504,9 @@ def batched_stream_decode_script(
             instead of being unrolled. Must be the module training used. Frames past
             the end of the real audio (the final partial chunk) are marked invalid,
             matching the model's training-side mask.
+        modality_ctx: if given, every LLM call runs inside ``modality_ctx(q_is_audio, k_is_audio, k_valid)`` -- the
+            context that makes the lower layers two-stream (text-blind) exactly as in training. ``q_is_audio`` is
+            ``(na, Lq)`` for the rows being fed and ``k_is_audio`` / ``k_valid`` are ``(na, Lk)`` over the whole cache.
         max_history_tokens: if ``> 0``, cap the CONDITIONING history to the most
             recent N emitted tokens (the instruction is always kept). Bounds the
             per-chunk prefill so cost is linear rather than quadratic in
@@ -1545,6 +1550,8 @@ def batched_stream_decode_script(
 
     emitted: List[List[int]] = [[] for _ in range(B)]
     chunk_ids: List[List[int]] = [[] for _ in range(B)]
+
+    key_audio_box = [None]  # audio mask over the CURRENT cache's keys; the step loop extends it with text
 
     def prefill(seqs, chunk_frames, generated_lengths):
         """Build a fresh cache for instruction, text history, audio, and any current text."""
@@ -1607,13 +1614,15 @@ def batched_stream_decode_script(
             position_ids = position_ids - position_ids.min(dim=1, keepdim=True).values
         cur_pos = position_ids[:, -1] + 1  # (na,)
 
-        out = llm(
-            inputs_embeds=embeds,
-            attention_mask=prefill_mask,
-            position_ids=position_ids,
-            use_cache=True,
-            return_dict=True,
-        )
+        with modality_ctx(audio_mask, audio_mask, valid) if modality_ctx is not None else nullcontext():
+            out = llm(
+                inputs_embeds=embeds,
+                attention_mask=prefill_mask,
+                position_ids=position_ids,
+                use_cache=True,
+                return_dict=True,
+            )
+        key_audio_box[0] = audio_mask
         return out.past_key_values, out.logits[:, -1], valid.long(), cur_pos
 
     for k in range(max_chunks):
@@ -1788,14 +1797,17 @@ def batched_stream_decode_script(
                     feed[i] = eot_id  # harmless filler; the row is ignored downstream
             temb = embed_tokens(feed.unsqueeze(1))  # (na, 1, H)
             attn_running = torch.cat([attn_running, torch.ones(na, 1, dtype=attn_running.dtype, device=device)], dim=1)
-            out = llm(
-                inputs_embeds=temb,
-                attention_mask=attn_running,
-                position_ids=cur_pos.unsqueeze(1),
-                past_key_values=cache,
-                use_cache=True,
-                return_dict=True,
-            )
+            no_audio = torch.zeros(na, 1, dtype=torch.bool, device=device)
+            key_audio_box[0] = torch.cat([key_audio_box[0], no_audio], dim=1)
+            with modality_ctx(no_audio, key_audio_box[0], attn_running) if modality_ctx is not None else nullcontext():
+                out = llm(
+                    inputs_embeds=temb,
+                    attention_mask=attn_running,
+                    position_ids=cur_pos.unsqueeze(1),
+                    past_key_values=cache,
+                    use_cache=True,
+                    return_dict=True,
+                )
             cache = out.past_key_values
             cur_pos = cur_pos + 1
             logits = out.logits[:, -1]
