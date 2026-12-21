@@ -1463,7 +1463,8 @@ def batched_stream_decode_script(
     fusion_skip_threshold: float = float("inf"),
     fusion_skipped=None,
     rolling_history_tokens: int = 0,
-    modality_ctx: Optional[Callable[[Tensor, Tensor, Tensor], ContextManager]] = None,
+    modality_ctx: Optional[Callable[..., ContextManager]] = None,
+    audio_tower: Optional[Callable[[Tensor, Tensor], Tensor]] = None,
 ):
     """Batched greedy SCRIPT decode for ``B`` utterances at once.
 
@@ -1507,6 +1508,10 @@ def batched_stream_decode_script(
         modality_ctx: if given, every LLM call runs inside ``modality_ctx(q_is_audio, k_is_audio, k_valid)`` -- the
             context that makes the lower layers two-stream (text-blind) exactly as in training. ``q_is_audio`` is
             ``(na, Lq)`` for the rows being fed and ``k_is_audio`` / ``k_valid`` are ``(na, Lk)`` over the whole cache.
+        audio_tower: if given (needs ``modality_ctx``), the AUDIO stream of the lower layers is run on the utterance's
+            frames so far each chunk, ``audio_tower(frames (na, Lp, H), lens (na,)) -> (na, Lp, H)``, and the rows of
+            the current chunk are injected at the layer where the streams meet (``modality_ctx(..., inject=...)``).
+            Frames past the real audio are zero rows, as in training. Needs ``audio_history_chunks == 0``.
         max_history_tokens: if ``> 0``, cap the CONDITIONING history to the most
             recent N emitted tokens (the instruction is always kept). Bounds the
             per-chunk prefill so cost is linear rather than quadratic in
@@ -1552,6 +1557,9 @@ def batched_stream_decode_script(
     chunk_ids: List[List[int]] = [[] for _ in range(B)]
 
     key_audio_box = [None]  # audio mask over the CURRENT cache's keys; the step loop extends it with text
+    tower_rows_box = [None]  # per active stream: audio-stream hidden rows of the current chunk (audio_tower mode)
+    if audio_tower is not None and (modality_ctx is None or M != 0 or F != 0):
+        raise ValueError("audio_tower needs modality_ctx and audio_history_chunks == 0 with no fixed window")
 
     def prefill(seqs, chunk_frames, generated_lengths):
         """Build a fresh cache for instruction, text history, audio, and any current text."""
@@ -1614,7 +1622,13 @@ def batched_stream_decode_script(
             position_ids = position_ids - position_ids.min(dim=1, keepdim=True).values
         cur_pos = position_ids[:, -1] + 1  # (na,)
 
-        with modality_ctx(audio_mask, audio_mask, valid) if modality_ctx is not None else nullcontext():
+        ctx_kwargs = {}
+        if tower_rows_box[0] is not None:
+            rows = torch.zeros(na, max_c, H, dtype=dtype, device=device)
+            for i, r in enumerate(tower_rows_box[0]):
+                rows[i, : r.shape[0]] = r
+            ctx_kwargs["inject"] = torch.gather(rows, dim=1, index=gather_idx)
+        with modality_ctx(audio_mask, audio_mask, valid, **ctx_kwargs) if modality_ctx is not None else nullcontext():
             out = llm(
                 inputs_embeds=embeds,
                 attention_mask=prefill_mask,
@@ -1715,6 +1729,19 @@ def batched_stream_decode_script(
             z = window_compressor(wf, wv)  # (na, 1, H)
             chunk_frames = [z[i] for i in range(na)]
 
+        if audio_tower is not None:
+            ends = [min((k + 1) * chunk_size, n_frames[b]) for b in active]
+            Lp = max(ends)
+            prefix = torch.zeros(na, Lp, H, dtype=dtype, device=device)
+            for i, b in enumerate(active):
+                prefix[i, : ends[i]] = frames_list[b][: ends[i]].to(device=device, dtype=dtype)
+            hid = audio_tower(prefix, torch.tensor(ends, device=device))  # (na, Lp, H)
+            tower_rows_box[0] = []
+            for i, b in enumerate(active):
+                lo = k * chunk_size
+                row = hid.new_zeros(chunk_size, H)  # frames past the real audio stay zero, as in training
+                row[: ends[i] - lo] = hid[i, lo : ends[i]]
+                tower_rows_box[0].append(row)
         cache, logits, attn_running, cur_pos = prefill(seqs, chunk_frames, [0] * na)
 
         finished = [False] * na

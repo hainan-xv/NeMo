@@ -260,6 +260,10 @@ class ScriptSTTModelConfig(StreamingSTTModelConfig):
     modality_lora_rank: int = 0
     modality_lora_alpha: float = 0.0
     modality_lora_targets: Optional[List[str]] = None
+    # Run C: in layers [0, K) the audio is ONE causal stream over the WHOLE utterance (not one window per branch), with
+    # its own LoRA, and the text is a separate compact stream; they meet at layer K. Needs modality_lora_rank > 0,
+    # modality_text_blind, the dense backend, forced loss, flat layout and audio_history_chunks == 0. See TwoTower.
+    audio_whole_sequence: bool = False
     # If >= 0: freeze the whole LLM body, then re-enable ONLY the last N decoder layers and the final norm. (LoRA
     # parameters are created afterwards and stay trainable.) -1 leaves the freeze flags alone.
     train_top_layers: int = -1
@@ -574,6 +578,25 @@ class ScriptSTTModel(StreamingSTTModel):
         bypass = bool(getattr(self.core_cfg, "audio_bypass_local", False))
         lora_rank = int(getattr(self.core_cfg, "modality_lora_rank", 0) or 0)
         n_top = int(getattr(self.core_cfg, "train_top_layers", -1))
+        self._tower = None
+        whole = bool(getattr(self.core_cfg, "audio_whole_sequence", False))
+        if whole:
+            if bypass or lora_rank <= 0 or not self._text_blind:
+                raise ValueError(
+                    "audio_whole_sequence needs modality_lora_rank > 0, modality_text_blind and no bypass"
+                )
+            if str(self.core_cfg.attn_backend or "dense").lower() != "dense":
+                raise ValueError("audio_whole_sequence is implemented for attn_backend='dense' only")
+            if str(self.core_cfg.loss_type or "forced").lower() != "forced" or getattr(
+                self.core_cfg, "twod_layout", False
+            ):
+                raise ValueError("audio_whole_sequence needs the flat layout and forced loss")
+            if int(getattr(self.core_cfg, "audio_history_chunks", 0) or 0) != 0 or int(
+                getattr(self.core_cfg, "audio_window_frames", 0) or 0
+            ):
+                raise ValueError("audio_whole_sequence needs audio_history_chunks=0 and no fixed audio window")
+            if self.core_cfg.train_mask_modes:
+                raise ValueError("audio_whole_sequence does not support train_mask_modes")
         if self._text_blind or bypass or lora_rank > 0:
             if n_local <= 0:
                 raise ValueError(
@@ -595,7 +618,27 @@ class ScriptSTTModel(StreamingSTTModel):
             logging.info(
                 "train_top_layers=%d: LLM body frozen except the last %d layers and the final norm", n_top, n_top
             )
-        if bypass or lora_rank > 0:
+        if whole:
+            from nemo.collections.speechlm2.parts.script_modality import TwoTower
+
+            _llm = self.llm.get_base_model() if hasattr(self.llm, "get_base_model") else self.llm
+            self._tower = TwoTower(
+                _llm,
+                self._llm_core_layers(),
+                n_local,
+                lora_rank,
+                lora_alpha=float(getattr(self.core_cfg, "modality_lora_alpha", 0.0) or 0.0),
+                lora_targets=getattr(self.core_cfg, "modality_lora_targets", None),
+            )
+            # registered so the optimizer, DDP and checkpoints see the audio stream's LoRA
+            self.audio_tower_lora = self._tower.lower_lora
+            logging.info(
+                "audio_whole_sequence: K=%d, audio stream = one causal sequence per utterance, LoRA r=%d (+%.1fM params)",
+                n_local,
+                lora_rank,
+                sum(p_.numel() for p_ in self._tower.parameters()) / 1e6,
+            )
+        elif bypass or lora_rank > 0:
             from nemo.collections.speechlm2.parts.script_modality import ModalityLayers
 
             self._modality = ModalityLayers(
@@ -1026,13 +1069,51 @@ class ScriptSTTModel(StreamingSTTModel):
         finally:
             self._cur_is_audio = prev
 
-    def _modality_decode_ctx(self, q_audio: Tensor, k_audio: Tensor, k_valid: Tensor):
+    def _tower_training_forward(self, batch: ScriptBatch):
+        """Run c: audio as one causal stream per utterance and text as a compact stream, merged at layer K."""
+        if batch.is_audio is None or batch.order_ids is None:
+            raise ValueError("audio_whole_sequence needs ScriptBatch.is_audio and order_ids")
+        enc, enc_lens = self.perception(input_signal=batch.audios, input_signal_length=batch.audio_lens)
+        frame_index = batch.audio_frame_index
+        if frame_index is None:  # history 0: audio slots are the frames in order, one slot per frame
+            frame_index = batch.is_audio.long().cumsum(dim=1) - 1
+        impl, mask = self._training_attention(batch, enc.dtype)
+        self._train_attn_ctx = (impl, None)
+        with self._attn_implementation(impl):
+            return self._tower.forward(
+                self._embed_tokens,
+                self._llm_forward,
+                enc,
+                enc_lens,
+                batch.input_tokens,
+                batch.seg_ids,
+                batch.order_ids,
+                batch.prefix_len,
+                batch.valid,
+                batch.is_audio,
+                frame_index,
+                batch.position_ids,
+                mask,
+            )
+
+    def _audio_tower_fn(self):
+        """Decoder handle for run C's audio stream: ``(frames (N, Lp, H), lens (N,)) -> (N, Lp, H)``."""
+
+        def fn(frames: Tensor, lens: Tensor) -> Tensor:
+            valid = torch.arange(frames.shape[1], device=frames.device)[None] < lens[:, None]
+            return self._tower.audio_stream(frames, valid)
+
+        return fn
+
+    def _modality_decode_ctx(self, q_audio: Tensor, k_audio: Tensor, k_valid: Tensor, inject: Optional[Tensor] = None):
         """Context for ONE decoder LLM call under text-blind lower layers (see parts/script_modality.py).
 
         Publishes which query rows are audio and gives layers [0, K) the disjoint-stream mask. With text_blind
         but no bypass/LoRA (a pure mask arm) there is nothing to publish, only the mask to swap.
         """
         dtype = self._embed_tokens(torch.zeros(1, 1, dtype=torch.long, device=q_audio.device)).dtype
+        if self._tower is not None:
+            return self._tower.decode_context(q_audio, k_audio, k_valid, dtype, inject=inject)
         if self._modality is not None:
             return self._modality.decode_context(self._publish_is_audio, q_audio, k_audio, k_valid, dtype)
         from nemo.collections.speechlm2.parts.script_modality import ModalityLayers, local_additive_mask
@@ -1120,7 +1201,7 @@ class ScriptSTTModel(StreamingSTTModel):
             text_only=(mode == "no_audio"),
             bidirectional_audio=self._bidirectional_audio,
         )
-        if getattr(self, "_text_blind", False):
+        if getattr(self, "_text_blind", False) and getattr(self, "_tower", None) is None:
             if mode != "normal" or batch.is_audio is None:
                 raise ValueError("modality_text_blind needs ScriptBatch.is_audio and the 'normal' train mask mode")
             # Layers [0, K): the two modalities are disjoint streams. Swapped in by _per_layer_masks().
@@ -2225,42 +2306,45 @@ class ScriptSTTModel(StreamingSTTModel):
         if self._twod_layout:
             return self._twod_training_step(batch, batch_idx)
 
-        input_embeds = self._script_input_embeds(batch)
-        impl, mask = self._training_attention(batch, input_embeds.dtype)
-        plan = getattr(batch, "attn_plan", None)
-        if self._attn_backend == "script" and plan is None:
-            # The structured backend needs the plan to know the block layout; with
-            # none active it falls through to plain SDPA, which is BOTH causal and
-            # blind to the cross-branch rule the whole design rests on. Refuse
-            # rather than train a silently different model.
-            raise ValueError(
-                "attn_backend='script' but the batch carries no attn_plan, so the structured "
-                "kernel would fall back to unmasked SDPA -- branches would attend each other. "
-                "Use attn_backend='dense' or 'flex', or populate batch.attn_plan via "
-                "script_attention.build_attention_plan()."
-            )
-        if plan is not None and self._bidirectional_audio:
-            plan = replace(plan, bidirectional_audio=True)
-        # Activation checkpointing recomputes this forward during backward(), by
-        # which time the context manager below has already restored the previous
-        # implementation. The recompute would then run under a DIFFERENT attention
-        # backend than the forward -- torch compares the saved tensors' metadata and
-        # raises CheckpointError (or, with flex, the BlockMask reaches SDPA and dies
-        # on .ndim). Record what this step trained under so backward() can re-enter it.
-        self._train_attn_ctx = (impl, plan if self._attn_backend == "script" else None)
-        with (
-            self._attn_implementation(impl),
-            _maybe_plan(plan if self._attn_backend == "script" else None),
-            self._per_layer_masks(mask),
-            self._modality_mask_published(batch),
-        ):
-            out = self._llm_forward(
-                inputs_embeds=input_embeds,
-                attention_mask=_top_level_mask(mask),
-                position_ids=batch.position_ids,
-                use_cache=False,
-                return_dict=True,
-            )
+        if getattr(self, "_tower", None) is not None:
+            out = self._tower_training_forward(batch)
+        else:
+            input_embeds = self._script_input_embeds(batch)
+            impl, mask = self._training_attention(batch, input_embeds.dtype)
+            plan = getattr(batch, "attn_plan", None)
+            if self._attn_backend == "script" and plan is None:
+                # The structured backend needs the plan to know the block layout; with
+                # none active it falls through to plain SDPA, which is BOTH causal and
+                # blind to the cross-branch rule the whole design rests on. Refuse
+                # rather than train a silently different model.
+                raise ValueError(
+                    "attn_backend='script' but the batch carries no attn_plan, so the structured "
+                    "kernel would fall back to unmasked SDPA -- branches would attend each other. "
+                    "Use attn_backend='dense' or 'flex', or populate batch.attn_plan via "
+                    "script_attention.build_attention_plan()."
+                )
+            if plan is not None and self._bidirectional_audio:
+                plan = replace(plan, bidirectional_audio=True)
+            # Activation checkpointing recomputes this forward during backward(), by
+            # which time the context manager below has already restored the previous
+            # implementation. The recompute would then run under a DIFFERENT attention
+            # backend than the forward -- torch compares the saved tensors' metadata and
+            # raises CheckpointError (or, with flex, the BlockMask reaches SDPA and dies
+            # on .ndim). Record what this step trained under so backward() can re-enter it.
+            self._train_attn_ctx = (impl, plan if self._attn_backend == "script" else None)
+            with (
+                self._attn_implementation(impl),
+                _maybe_plan(plan if self._attn_backend == "script" else None),
+                self._per_layer_masks(mask),
+                self._modality_mask_published(batch),
+            ):
+                out = self._llm_forward(
+                    inputs_embeds=input_embeds,
+                    attention_mask=_top_level_mask(mask),
+                    position_ids=batch.position_ids,
+                    use_cache=False,
+                    return_dict=True,
+                )
         logits = out["logits"]  # (B, T, V)
 
         target_ids = batch.target_tokens
@@ -2756,6 +2840,7 @@ class ScriptSTTModel(StreamingSTTModel):
             chat_fusion=chat_fusion,
             **({"window_compressor": self._window_compressor_fn()} if self._compress_audio else {}),
             **({"modality_ctx": self._modality_decode_ctx} if self._text_blind else {}),
+            **({"audio_tower": self._audio_tower_fn()} if self._tower is not None else {}),
             fusion_lam=fusion_lam,
             fusion_margin_threshold=fusion_margin_threshold,
             fusion_stats=fusion_stats,

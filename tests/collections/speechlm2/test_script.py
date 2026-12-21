@@ -4017,8 +4017,8 @@ def test_training_forward_records_the_attention_context_for_backward():
     from nemo.collections.speechlm2.models.script_model import ScriptSTTModel
 
     src = inspect.getsource(ScriptSTTModel)
-    # Both training paths (flat and 2-D) record it; backward() consumes it.
-    assert src.count("self._train_attn_ctx = (impl,") == 2
+    # Every training path (flat, 2-D, and the two-tower audio_whole_sequence forward) records it; backward() consumes it.
+    assert src.count("self._train_attn_ctx = (impl,") == 3
     assert "self._train_attn_ctx or (None, None)" in src
 
 

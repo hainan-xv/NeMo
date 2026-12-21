@@ -356,3 +356,153 @@ def test_every_per_layer_masks_call_site_passes_the_top_level_full_mask():
     assert len(blocks) == 3
     for b in blocks:
         assert "attention_mask=_top_level_mask(mask)" in b, b
+
+
+# ---------------------------------------------------------------------------
+# Run C: audio as ONE causal stream over the whole utterance, text as a compact stream
+# ---------------------------------------------------------------------------
+
+
+def _tower(model, seed=1):
+    from nemo.collections.speechlm2.parts.script_modality import TwoTower
+
+    tt = TwoTower(model, model.model.layers, K, lora_rank=4, lora_alpha=8.0)
+    torch.manual_seed(seed)
+    for p in tt.parameters():
+        torch.nn.init.normal_(p, std=0.3)
+    return tt
+
+
+def _tower_logits(model, tt, ex, enc):
+    T = ex.input_ids.numel()
+    valid = torch.ones(1, T, dtype=torch.bool)
+    full = build_script_mask(ex.seg_ids[None], ex.order_ids[None], ex.prefix_len[None], valid, torch.float32)
+    fi = ex.is_audio[None].long().cumsum(dim=1) - 1
+    out = tt.forward(
+        model.get_input_embeddings(),
+        model,
+        enc[None],
+        torch.tensor([enc.shape[0]]),
+        ex.input_ids[None],
+        ex.seg_ids[None],
+        ex.order_ids[None],
+        ex.prefix_len[None],
+        valid,
+        ex.is_audio[None],
+        fi,
+        ex.position_ids[None],
+        full,
+    )
+    return out.logits[0]
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("n_frames", [6, 5])  # 5 => the last chunk is partial and padded with zero rows
+def test_whole_sequence_decode_matches_the_training_forward(n_frames):
+    model = _tiny_qwen3()
+    H = model.config.hidden_size
+    tt = _tower(model)
+    torch.manual_seed(5)
+    cs = 2
+    frames = torch.randn(n_frames, H)
+
+    def ctx(q, k, v, inject=None):
+        return tt.decode_context(q, k, v, torch.float32, inject=inject)
+
+    emitted, chunk_ids = batched_stream_decode_script(
+        llm=model,
+        embed_tokens=model.get_input_embeddings(),
+        instruction_ids_list=[INSTR],
+        frames_list=[frames],
+        chunk_size=cs,
+        vision_start_id=VS,
+        vision_end_id=VE,
+        eot_id=EOT,
+        pad_id=0,
+        max_new_tokens=4,
+        return_chunk_ids=True,
+        modality_ctx=ctx,
+        audio_tower=lambda f, lens: tt.audio_stream(f, torch.arange(f.shape[1])[None] < lens[:, None]),
+    )
+    per_chunk = [[] for _ in range(3)]
+    for tok, k in zip(emitted[0], chunk_ids[0]):
+        per_chunk[k].append(tok)
+    packed = build_packed_chunk_example(
+        INSTR, [ChunkSpec(audio_len=cs, target_ids=t) for t in per_chunk], VS, VE, EOT, supervise_eot=False
+    )
+    logits = _tower_logits(model, tt, packed, frames)
+    sup = (packed.target_ids != IGNORE_INDEX).nonzero(as_tuple=True)[0]
+    assert sup.numel() > 0
+    torch.testing.assert_close(logits[sup].argmax(-1), packed.target_ids[sup])
+
+
+@torch.no_grad()
+def test_audio_stream_is_causal_over_the_whole_utterance():
+    model = _tiny_qwen3()
+    H = model.config.hidden_size
+    tt = _tower(model)
+    torch.manual_seed(2)
+    a = torch.randn(1, 8, H)
+    valid = torch.ones(1, 8, dtype=torch.bool)
+    base = tt.audio_stream(a, valid)
+    b = a.clone()
+    b[:, 5:] = torch.randn(1, 3, H)  # change only LATER frames
+    later = tt.audio_stream(b, valid)
+    torch.testing.assert_close(later[:, :5], base[:, :5])  # earlier frames cannot see them
+    assert (later[:, 5:] - base[:, 5:]).abs().max() > 1e-4
+    c = a.clone()
+    c[:, 0] = torch.randn(1, H)  # change the FIRST frame: every later frame, in any chunk, must notice
+    assert (tt.audio_stream(c, valid)[:, 7] - base[:, 7]).abs().max() > 1e-4
+
+
+@torch.no_grad()
+def test_padded_frames_do_not_leak_into_real_ones():
+    model = _tiny_qwen3()
+    H = model.config.hidden_size
+    tt = _tower(model)
+    torch.manual_seed(3)
+    a = torch.randn(1, 6, H)
+    valid = torch.tensor([[True] * 4 + [False] * 2])
+    out1 = tt.audio_stream(a, valid)
+    b = a.clone()
+    b[:, 4:] = torch.randn(1, 2, H)
+    torch.testing.assert_close(tt.audio_stream(b, valid)[:, :4], out1[:, :4])
+
+
+def test_compact_text_indices_keeps_text_in_order_and_drops_audio_and_padding():
+    from nemo.collections.speechlm2.parts.script_modality import compact_text_indices
+
+    is_audio = torch.tensor([[0, 1, 1, 0, 0, 0], [0, 0, 1, 0, 0, 0]], dtype=torch.bool)
+    valid = torch.tensor([[1, 1, 1, 1, 1, 0], [1, 1, 1, 1, 0, 0]], dtype=torch.bool)
+    idx, ok = compact_text_indices(is_audio, valid)
+    assert idx.shape == (2, 3)
+    assert idx[0, :3].tolist() == [0, 3, 4] and ok[0].tolist() == [True, True, True]
+    assert idx[1, :3].tolist() == [0, 1, 3] and ok[1].tolist() == [True, True, True]
+    valid2 = torch.tensor([[1, 1, 1, 1, 0, 0], [1, 0, 1, 0, 0, 0]], dtype=torch.bool)
+    idx, ok = compact_text_indices(is_audio, valid2)
+    assert ok.sum(1).tolist() == [2, 1] and idx[0, :2].tolist() == [0, 3] and idx[1, :1].tolist() == [0]
+
+
+def test_gradients_reach_only_the_lora_and_the_encoder_frames():
+    model = _tiny_qwen3()
+    H = model.config.hidden_size
+    for p in model.parameters():
+        p.requires_grad_(False)
+    tt = _tower(model)
+    packed = _packed()
+    enc = torch.randn(int(packed.is_audio.sum()), H, requires_grad=True)
+    _tower_logits(model, tt, packed, enc).logsumexp(-1).sum().backward()
+    assert enc.grad is not None and enc.grad.abs().sum() > 0
+    assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in tt.lower_lora.parameters())
+    assert all(p.grad is None for p in model.model.layers[0].self_attn.q_proj.parameters())
+
+
+def test_twins_share_the_frozen_weights_and_leave_the_model_unchanged():
+    model = _tiny_qwen3()
+    before = [k for k, _ in model.named_parameters()]
+    tt = _tower(model)
+    twins = tt.twins()
+    assert twins[0].self_attn.q_proj.base is model.model.layers[0].self_attn.q_proj
+    assert [k for k, _ in model.named_parameters() if "lora_" not in k] == before
+    assert model.model.layers[0].self_attn.q_proj.__class__.__name__ == "Linear"  # original untouched
+    assert len(model.model.layers) == 3 and not isinstance(model.model.norm, torch.nn.Identity)
