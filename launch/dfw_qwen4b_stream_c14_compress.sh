@@ -22,7 +22,8 @@
 #   * CHUNK_SIZES=[14] (the base was multi-chunk [14,28,42]);
 #   * model.compress_audio=true: each branch's window collapses to ONE LLM slot made by a trainable WindowCompressor
 #     between the encoder output and the LLM (audio_history_chunks=0, so the window is the 14-frame chunk itself);
-#   * warm start from the base run's step=60000 checkpoint (a hard-linked snapshot, safe from checkpoint rotation).
+#   * warm start from the base run's 5-checkpoint average (steps 26k/58k/60k/62k/64k; weights-only, 10 GB, the model
+#     that was evaluated). It lives in an eval snapshot dir, so it is safe from checkpoint rotation.
 #     The compressor is new, so it is reported missing and starts at its zero-init (= masked mean of the window).
 #   * WANDB entity pinned to nvidia.
 # Flat layout + forced loss only. Compare against the base run at chunk 14, not against its multi-chunk average.
@@ -76,7 +77,7 @@ NUM_WORKERS="${NUM_WORKERS:-4}"
 
 PRETOKENIZE="${PRETOKENIZE:-false}"
 
-INIT_CKPT="${INIT_CKPT:-${MYDIR}/results/SpeechlmScript2/ev_q4b_stream_avg_20261212T160000Z/ev_q4b_stream_avg_20261212T160000Z/checkpoints/step=60000-val_wer=0.0807.ckpt}"
+INIT_CKPT="${INIT_CKPT:-${MYDIR}/results/SpeechlmScript2/ev_q4b_stream_avg_20261212T160000Z/ev_q4b_stream_avg_20261212T160000Z/checkpoints/ev_q4b_stream_avg_20261212T160000Z-averaged.ckpt}"
 
 PRETRAINED_LLM=${MYDIR}/pretrained_models/huggingface/Qwen/Qwen3-4B
 PRETRAINED_ASR=${HEH}/pretrained_models/huggingface/nvidia/nemotron-speech-streaming-en-0.6b/nemotron-speech-streaming-en-0.6b.nemo
