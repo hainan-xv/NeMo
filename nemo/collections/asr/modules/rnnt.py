@@ -26,6 +26,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
@@ -1908,11 +1909,21 @@ class RNNTAttJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMix
         chunk_size: int = -1,
         history_chunks: int = 0,
         window_frames: int = 0,
+        attn_gate: bool = False,
     ):
         super().__init__()
 
         self.vocabulary = vocabulary
         self.chunk_size = chunk_size
+        # SIGMOID-GATE ATTENTION. False = the original softmax over [chunk frames + one zero frame]. True = every frame
+        # gets an independent gate sigmoid(q.k/sqrt(d) + b_h) and the output is the UNNORMALISED sum of gate*V, so the
+        # joiner can attend to nothing (all gates ~0) without the fake zero frame, and a one-frame chunk is a real
+        # on/off decision instead of the identity a softmax over one element would be. The zero slot is still
+        # materialised (keeps every tensor shape and mask unchanged) but is masked out. b_h is a learned per-head bias
+        # initialised to -log(chunk_size) so the gates sum to ~1 at the start, matching the softmax's scale.
+        self.attn_gate = bool(attn_gate)
+        if self.attn_gate:
+            self.gate_bias = nn.Parameter(torch.full((4,), -math.log(max(int(chunk_size), 2))))
         # Frames the joint may ATTEND to, beyond the chunk it is emitting for.
         # 0 = standard CHAT. See _apply_history_window.
         self.history_chunks = int(history_chunks)
@@ -2157,6 +2168,20 @@ class RNNTAttJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMix
         chunked, chunk_lengths = self._apply_history_window(chunked, chunk_lengths)
         return chunked.transpose(1, 2), num_chunks, chunk_lengths
 
+    def _attn_weights(self, scores: torch.Tensor, head_dim: int, head_axis: int) -> torch.Tensor:
+        """Attention weights over the last axis (chunk frames + the trailing zero slot).
+
+        Softmax mode: unchanged. Gate mode: independent sigmoid per frame, zero slot forced to 0, see ``attn_gate``.
+        ``head_axis`` locates the head dimension of ``scores`` (it differs per call site).
+        """
+        if not self.attn_gate:
+            return F.softmax(scores / (head_dim**0.5), dim=-1)
+        scores = scores.clone()
+        scores[..., -1] = -19999  # the appended zero frame is not an option in gate mode
+        shape = [1] * scores.dim()
+        shape[head_axis] = self.gate_bias.numel()
+        return torch.sigmoid(scores / (head_dim**0.5) + self.gate_bias.view(shape).to(scores.dtype))
+
     def cross_attention_on_path(self, f, g, sizes, b_idx, t_idx, u_idx, num_heads=4):
         """Cross-attention evaluated ONLY at the given (batch, chunk, label) triples.
 
@@ -2217,7 +2242,7 @@ class RNNTAttJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMix
             # appended zero frame.
             scores = scores.masked_fill(torch.logical_and(idx >= valid, idx != C - 1), -19999)
 
-        w = F.softmax(scores / (head_dim**0.5), dim=-1)
+        w = self._attn_weights(scores, head_dim, 1)
         w = self.attention_dropout(w)
         attended = torch.matmul(w, v)  # [N, H, 1, head_dim]
         attended = attended.transpose(1, 2).reshape(N, D)
@@ -2290,7 +2315,7 @@ class RNNTAttJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMix
             scores = scores.masked_fill(torch.logical_and(idx >= lens, idx != C - 1), -19999)
         scores = scores.masked_fill(~valid.view(B, T, width, 1, 1), -19999)
 
-        w = F.softmax(scores / (head_dim**0.5), dim=-1)
+        w = self._attn_weights(scores, head_dim, -2)
         w = self.attention_dropout(w)
         attended = torch.einsum("btwhc,btchd->btwhd", w, v).reshape(B, T, width, D)
         attended = attended * valid.unsqueeze(-1)
@@ -2360,7 +2385,7 @@ class RNNTAttJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMix
             scores = scores.masked_fill(torch.logical_and(idx >= lens, idx != C - 1), -19999)
         scores = scores.masked_fill(~valid.view(B, U, W, 1, 1), -19999)
 
-        w = F.softmax(scores / (head_dim**0.5), dim=-1)
+        w = self._attn_weights(scores, head_dim, -2)
         w = self.attention_dropout(w)
         attended = torch.einsum("buwhc,buwchd->buwhd", w, v).reshape(B, U, W, D)
         attended = attended * valid.unsqueeze(-1)  # dead nodes contribute nothing
@@ -2500,10 +2525,8 @@ class RNNTAttJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMix
             # Apply mask
             attention_scores = attention_scores.masked_fill(mask, -19999)
 
-        attention_scores = attention_scores.view(-1, C)
-
-        # Apply softmax and dropout
-        attention_weights = F.softmax(attention_scores / (head_dim**0.5), dim=-1)
+        # Apply softmax (or sigmoid gate) and dropout; scores are [B, T, H, U, C] so the head axis is 2
+        attention_weights = self._attn_weights(attention_scores, head_dim, 2)
         attention_weights = self.attention_dropout(attention_weights).view(-1, U, C)
 
         # Apply attention to values
