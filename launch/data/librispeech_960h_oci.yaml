@@ -1,0 +1,23 @@
+# LibriSpeech 960 h as NeMo tarred shards, for the OCI FastConformer-Large RNN-T recipe
+# (launch/oci_librispeech_fc_large_rnnt.sh). Text is the ORIGINAL LibriSpeech transcript: lowercase, no punctuation.
+# These are the plain NeMo_ASR_SET v4.0 manifests, not the Granary PnC/Qwen-aligned ones under heh/manifests.
+# Weights are hours, so sampling is proportional to corpus size. The top-level `type: group` entry is required:
+# without it Lhotse dies at [0].type.
+- type: group
+  weight: 1.0
+  input_cfg:
+  - corpus: librispeech_train_clean_100
+    type: nemo_tarred
+    manifest_filepath: /lustre/fsw/portfolios/coreai/projects/coreai_dlalgo_ci/data/ASR/NeMo_ASR_SET/English/v4.0/LibriSpeech/train-clean-100/en/sharded_manifests/manifest__OP_0..27_CL_.json
+    tarred_audio_filepaths: /lustre/fsw/portfolios/coreai/projects/coreai_dlalgo_ci/data/ASR/NeMo_ASR_SET/English/v4.0/LibriSpeech/train-clean-100/en/tars/audio__OP_0..27_CL_.tar
+    weight: 100.6
+  - corpus: librispeech_train_clean_360
+    type: nemo_tarred
+    manifest_filepath: /lustre/fsw/portfolios/coreai/projects/coreai_dlalgo_ci/data/ASR/NeMo_ASR_SET/English/v4.0/LibriSpeech/train-clean-360/en/sharded_manifests/manifest__OP_0..100_CL_.json
+    tarred_audio_filepaths: /lustre/fsw/portfolios/coreai/projects/coreai_dlalgo_ci/data/ASR/NeMo_ASR_SET/English/v4.0/LibriSpeech/train-clean-360/en/tars/audio__OP_0..100_CL_.tar
+    weight: 363.6
+  - corpus: librispeech_train_other_500
+    type: nemo_tarred
+    manifest_filepath: /lustre/fsw/portfolios/coreai/projects/coreai_dlalgo_ci/data/ASR/NeMo_ASR_SET/English/v4.0/LibriSpeech/train-other-500/en/sharded_manifests/manifest__OP_0..144_CL_.json
+    tarred_audio_filepaths: /lustre/fsw/portfolios/coreai/projects/coreai_dlalgo_ci/data/ASR/NeMo_ASR_SET/English/v4.0/LibriSpeech/train-other-500/en/tars/audio__OP_0..144_CL_.tar
+    weight: 496.7

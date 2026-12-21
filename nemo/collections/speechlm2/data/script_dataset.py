@@ -63,6 +63,10 @@ class ScriptSTTDataConfig(StreamingSTTDataConfig):
             of chunks, so the acoustic context is constant across chunk sizes.
             Takes precedence over ``audio_history_chunks``. Must match
             ``model.audio_window_frames``.
+        compress_audio: each branch carries ONE audio slot standing for its whole
+            window (see ``build_packed_chunk_example``); the model's
+            ``WindowCompressor`` fills it. Must match ``model.compress_audio``.
+            Flat layout, forced loss only.
         twod_layout: emit the 2-D layout (spine + branches on a batch axis)
             instead of one flat packed sequence. Mathematically identical -- see
             ``test_parity_twod_vs_flat`` -- but it never materialises the
@@ -160,6 +164,7 @@ class ScriptSTTDataConfig(StreamingSTTDataConfig):
 
     audio_history_chunks: int = 0
     audio_window_frames: int = 0
+    compress_audio: bool = False
     twod_layout: bool = False
     chunk_size_seed: int = 1234
     read_write: bool = False
@@ -265,6 +270,8 @@ class ScriptBatch:
     target_tokens: Optional[torch.Tensor] = None
     is_audio: Optional[torch.Tensor] = None
     audio_frame_index: Optional[torch.Tensor] = None
+    # compress_audio only: exclusive end frame of the window each audio slot summarises (frame_index holds the start).
+    audio_window_end: Optional[torch.Tensor] = None
     valid: Optional[torch.Tensor] = None
     text: Optional[List[str]] = None
     cuts: Optional[object] = None
@@ -314,6 +321,9 @@ class ScriptSTTDataset(StreamingSTTDataset):
         self._audio_history_chunks = max(int(self.cfg.audio_history_chunks), 0)
         self._audio_window_frames = max(int(self.cfg.audio_window_frames), 0)
         self._twod_layout = bool(self.cfg.twod_layout)
+        self._compress_audio = bool(self.cfg.compress_audio)
+        if self._compress_audio and self._twod_layout:
+            raise ValueError("compress_audio is implemented for the flat layout only; set twod_layout=false")
         if self._audio_window_frames > 0 and self._audio_history_chunks > 0:
             logging.warning(
                 "Both audio_window_frames=%d and audio_history_chunks=%d are set; "
@@ -406,6 +416,8 @@ class ScriptSTTDataset(StreamingSTTDataset):
                 "Inference MUST pass force_word_start=False to match."
             )
         self._banded = self._loss_type == "banded"
+        if self._banded and self._compress_audio:
+            raise ValueError("compress_audio is not implemented for the banded loss yet (forced loss only)")
         if self._banded and (self._twod_layout or not self._target_partition):
             raise ValueError(
                 "loss_type='banded' requires twod_layout=false and target_construction='partition'; "
@@ -845,6 +857,7 @@ class ScriptSTTDataset(StreamingSTTDataset):
                     audio_window_frames=self._audio_window_frames,
                     gate_in_history=self._gate_in_history,
                     position_scheme=position_scheme,
+                    **({"compress_audio": True} if self._compress_audio else {}),
                 )
             )
 
@@ -908,8 +921,11 @@ class ScriptSTTDataset(StreamingSTTDataset):
             # the audio slots are a plain 0,1,2,... run, so the model can take the
             # cheaper (and numerically identical) cumsum interleave path.
             audio_frame_index=(
-                packed.audio_frame_index if (self._audio_history_chunks > 0 or self._audio_window_frames > 0) else None
+                packed.audio_frame_index
+                if (self._audio_history_chunks > 0 or self._audio_window_frames > 0 or self._compress_audio)
+                else None
             ),
+            audio_window_end=packed.audio_window_end if self._compress_audio else None,
             valid=packed.valid,
             text=text,
             cuts=cuts,

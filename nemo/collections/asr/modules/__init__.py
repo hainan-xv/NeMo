@@ -36,6 +36,7 @@ from nemo.collections.asr.modules.conv_asr import (  # noqa: F401
     ParallelConvASREncoder,
     SpeakerDecoder,
 )
+from nemo.collections.asr.modules.cqt_preprocessing import ConstantQSpectrogramPreprocessor  # noqa: F401
 from nemo.collections.asr.modules.hybrid_autoregressive_transducer import HATJoint  # noqa: F401
 from nemo.collections.asr.modules.lstm_decoder import LSTMDecoder  # noqa: F401
 from nemo.collections.asr.modules.parallel_expert_encoder import ParallelExpertEncoder  # noqa: F401
@@ -63,6 +64,7 @@ from nemo.collections.asr.modules.transformer_encoder import (  # noqa: F401
 
 __all__ = [
     'AudioToMelSpectrogramPreprocessor',
+    'ConstantQSpectrogramPreprocessor',
     'AudioToMFCCPreprocessor',
     'CropOrPadSpectrogramAugmentation',
     'MaskedPatchAugmentation',

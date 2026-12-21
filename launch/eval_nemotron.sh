@@ -92,6 +92,11 @@ PAD_EXTRA_SECONDS="${PAD_EXTRA_SECONDS:-0.5}"
 FRAME_TRIM="${FRAME_TRIM:-}"
 FRAME_TRIM_ARG=""
 [[ -n "${FRAME_TRIM}" ]] && FRAME_TRIM_ARG="--frame_trim ${FRAME_TRIM}"
+# Greedy-decoding cap on tokens per decoder STEP (empty = the model's own, stock 10). For a CHAT model a step is a
+# whole chunk, so 10 can truncate busy chunks. It changes the decode, so it is part of the results-dir label below.
+MAX_SYMBOLS="${MAX_SYMBOLS:-}"
+MAX_SYMBOLS_ARG=""
+[[ -n "${MAX_SYMBOLS}" ]] && MAX_SYMBOLS_ARG="--max_symbols ${MAX_SYMBOLS}"
 
 # FULL_CONTEXT=1 for a NON-CAUSAL encoder (att_context_size [-1,-1]). The joint
 # still chunks emission at CHUNK_SIZE, so the objective is unchanged -- but the
@@ -156,6 +161,7 @@ EMIT_CHUNK_IDS="${EMIT_CHUNK_IDS:-}"
 DECODE_LABEL="chunk${CHUNK_SIZE:-default}_${MODE}"
 [[ -n "${EMIT_CHUNK_IDS}" ]] && DECODE_LABEL="${DECODE_LABEL}_emit"
 [[ -n "${FRAME_TRIM}" ]] && DECODE_LABEL="${DECODE_LABEL}_trim${FRAME_TRIM}"
+[[ -n "${MAX_SYMBOLS}" ]] && DECODE_LABEL="${DECODE_LABEL}_ms${MAX_SYMBOLS}"
 [[ "${FULL_CONTEXT}" == "1" ]] && DECODE_LABEL="${DECODE_LABEL}_fullctx"
 [[ "${PAD_EXTRA_SECONDS}" != "0" && "${PAD_EXTRA_SECONDS}" != "0.0" ]] && DECODE_LABEL="${DECODE_LABEL}_pad${PAD_EXTRA_SECONDS}"
 
@@ -190,6 +196,7 @@ model_path: "${MODEL_PATH}"
 mode: "${MODE}"
 chunk_size: ${CHUNK_SIZE}
 pad_extra_seconds: ${PAD_EXTRA_SECONDS}
+max_symbols: "${MAX_SYMBOLS}"
 chunk_seconds: $(python3 -c "print(f'{${CHUNK_SIZE} * 0.08:.2f}')" 2>/dev/null || echo "null")
 dtype: "${DTYPE}"
 batch_size: ${BATCH_SIZE}
@@ -267,6 +274,7 @@ echo "*******STARTING NEMOTRON LEADERBOARD EVAL********" \
         --chunk_size ${CHUNK_SIZE} \
         --pad_extra_seconds ${PAD_EXTRA_SECONDS} \
         ${FRAME_TRIM_ARG} \
+        ${MAX_SYMBOLS_ARG} \
         ${FULL_CONTEXT_ARG} \
         --dtype ${DTYPE} \
         > "\${log}" 2>&1 & \

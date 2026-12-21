@@ -118,6 +118,26 @@ def load_model(model_path: str, device: torch.device, dtype: torch.dtype, frame_
     return model.to(dtype).to(device).eval()
 
 
+def set_max_symbols(model, max_symbols: int) -> int:
+    """Rebuild the model's greedy decoder with a different per-step symbol cap and return the cap now in force.
+
+    Goes through change_decoding_strategy so the joint/duration wiring (TDT durations, the CHAT chunked joint) is
+    rebuilt exactly as for a fresh model, and then READS THE CAP BACK from the live decoder: setting a config key that
+    nothing reads would otherwise look identical to success.
+    """
+    from omegaconf import OmegaConf, open_dict
+
+    cfg = OmegaConf.create(OmegaConf.to_container(model.cfg.decoding, resolve=True))
+    with open_dict(cfg):
+        cfg.greedy.max_symbols = int(max_symbols)
+    model.change_decoding_strategy(cfg, verbose=False)
+    live = getattr(model.decoding.decoding, "max_symbols", None)
+    if live != int(max_symbols):
+        raise RuntimeError(f"requested max_symbols={max_symbols} but the live decoder has {live}")
+    _log(f"==> decoding max_symbols per step: {live}")
+    return live
+
+
 def resolve_att_context(model, chunk_size: int, left_context: int = None, full_context: bool = False) -> List[int]:
     """Map a chunk size in encoder frames to a supported ``att_context_size``.
 
@@ -362,6 +382,7 @@ def evaluate_shard(model, args) -> None:
         for i in bar:
             batch = shard[i : i + args.batch_size]
             paths = [b["path"] for b in batch]
+            steps_per_utt = None
             try:
                 if args.mode == "streaming":
                     if args.emit_chunk_ids:
@@ -369,6 +390,7 @@ def evaluate_shard(model, args) -> None:
                             model, paths, args.pad_and_drop_preencoded, per_step=True
                         )
                         chunks = _per_step_emissions(step_texts, len(paths))
+                        steps_per_utt = [[st[u] if u < len(st) else "" for st in step_texts] for u in range(len(paths))]
                     else:
                         hyps = transcribe_streaming(model, paths, args.pad_and_drop_preencoded)
                 else:
@@ -377,15 +399,20 @@ def evaluate_shard(model, args) -> None:
                 _log(f"    [WARN] batch at {i} failed ({type(e).__name__}: {e}); emitting empty hypotheses")
                 hyps = [""] * len(batch)
                 chunks = [None] * len(batch)
+                steps_per_utt = None
             if len(hyps) != len(batch):
                 _log(f"    [WARN] got {len(hyps)} hyps for {len(batch)} utts; padding")
                 hyps = (list(hyps) + [""] * len(batch))[: len(batch)]
             if not args.emit_chunk_ids or args.mode != "streaming":
                 chunks = [None] * len(batch)
-            for b, hyp, ch in zip(batch, hyps, chunks):
+            for bi, (b, hyp, ch) in enumerate(zip(batch, hyps, chunks)):
                 rec = {"key": b["key"], "reference": b["ref"], "hypothesis": hyp}
                 if ch is not None:
                     rec["chunks"] = ch
+                    # cumulative transcript after every streaming step (lets a caller see words that were revised
+                    # across steps, i.e. words whose pieces straddle a chunk boundary)
+                    if steps_per_utt is not None:
+                        rec["steps"] = steps_per_utt[bi]
                 fout.write(json.dumps(rec) + "\n")
                 done[b["key"]] += 1
             fout.flush()
@@ -453,6 +480,13 @@ def parse_args():
         type=int,
         default=None,
         help="CHAT flexible-delay: hide this many frames at the end of each chunk (the latency knob)",
+    )
+    p.add_argument(
+        "--max_symbols",
+        type=int,
+        default=0,
+        help="greedy decoding cap on tokens emitted per decoder step. 0 keeps the model's own setting. For a CHAT "
+        "model a step is a whole CHUNK (e.g. 16 frames), so the stock cap of 10 can truncate busy chunks.",
     )
     p.add_argument(
         "--left_context", type=int, default=None, help="left attention context in frames; default = the model's own"
@@ -538,6 +572,9 @@ def main() -> int:
         if int(joint.chunk_size) != int(args.chunk_size):
             _log(f"==> joint.chunk_size {int(joint.chunk_size)} -> {int(args.chunk_size)} (following the encoder)")
         joint.chunk_size = int(args.chunk_size)
+
+    if args.max_symbols and args.max_symbols > 0:
+        set_max_symbols(model, args.max_symbols)
 
     _log(
         f"==> mode={args.mode} chunk_size={args.chunk_size} frames "

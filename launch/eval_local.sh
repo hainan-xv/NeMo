@@ -142,8 +142,19 @@ case "$MODEL_KEY" in
         SYSTEM_PROMPT=""
         DRIVER_ARGS="--mode offline --full_context --pad_extra_seconds ${PAD_EXTRA_SECONDS}"
         ;;
+    chat_stream)
+        # Streaming (cache-aware, att_context_size [70,13] = chunk 14) CHAT/RNN-T .nemo checkpoints. OFFLINE decode with the model's OWN
+        # chunked attention mask (one encoder pass, no full-context override), pad 0.5 s like training -- same dependency structure as true
+        # cache-aware stepping. Point CHAT_NEMO at the .nemo and set EXP so two arms never share a results dir.
+        EXP="${EXP:-chat_stream}"
+        CKPT="${CHAT_NEMO:-}"
+        DRIVER="scripts/nemotron_leaderboard_eval.py"
+        MODEL_CLASS=""
+        SYSTEM_PROMPT=""
+        DRIVER_ARGS="--mode ${EVAL_MODE:-offline} --pad_extra_seconds ${PAD_EXTRA_SECONDS} ${EVAL_EXTRA:-}"
+        ;;
     *)
-        echo "ERROR: unknown model key '${MODEL_KEY}' (want script|fullctx|speechlm|nemotron|chat_fullctx64)" >&2
+        echo "ERROR: unknown model key '${MODEL_KEY}' (want script|fullctx|speechlm|nemotron|chat_fullctx64|chat_stream)" >&2
         exit 1 ;;
 esac
 
@@ -200,7 +211,7 @@ COMMON=(
 # driver rather than passing flags one of them would reject:
 #   nemotron: --model_path, no --pad_extra_seconds, no LLM args
 #   script:   --ckpt_path, --model_class, --system_prompt, --max_new_tokens
-if [[ "$MODEL_KEY" == "nemotron" || "$MODEL_KEY" == "chat_fullctx64" ]]; then
+if [[ "$MODEL_KEY" == "nemotron" || "$MODEL_KEY" == "chat_fullctx64" || "$MODEL_KEY" == "chat_stream" ]]; then
     COMMON+=(--model_path "$CKPT")
     # shellcheck disable=SC2206
     COMMON+=(${DRIVER_ARGS})

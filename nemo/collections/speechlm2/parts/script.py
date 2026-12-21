@@ -227,6 +227,11 @@ class PackedChunkExample:
             explicit gather on this index rather than a positional cumsum. With
             ``audio_history_chunks == 0`` it is exactly ``0, 1, 2, ...``.
         spine_len: number of spine tokens ``P`` (the spine is ``input_ids[:P]``).
+        audio_window_end: (T,) only with ``compress_audio``: the EXCLUSIVE end frame
+            of the window a compressed audio slot stands for (``-1`` elsewhere). In
+            that mode ``audio_frame_index`` at the slot holds the window START, so
+            the slot means "the compressor's summary of frames
+            ``[audio_frame_index, audio_window_end)``". ``None`` when not compressing.
     """
 
     input_ids: Tensor
@@ -238,6 +243,7 @@ class PackedChunkExample:
     is_audio: Tensor
     audio_frame_index: Tensor
     spine_len: int
+    audio_window_end: Optional[Tensor] = None
 
 
 def build_packed_chunk_example(
@@ -251,6 +257,7 @@ def build_packed_chunk_example(
     audio_window_frames: int = 0,
     gate_in_history: bool = False,
     position_scheme: str = BRANCH_SCHEME,
+    compress_audio: bool = False,
 ) -> PackedChunkExample:
     """Build the packed spine+branch layout for one utterance.
 
@@ -279,6 +286,12 @@ def build_packed_chunk_example(
             a constant acoustic context independent of the chunk size. Acts as a
             floor (a longer chunk keeps all its own frames) and takes precedence
             over ``audio_history_chunks``. See :func:`audio_window_start`.
+        compress_audio: collapse each branch's window to ONE audio slot
+            (``<vs> Z <ve> words <eot>``). The window is unchanged -- same start,
+            same end -- but it is described by ``(audio_frame_index,
+            audio_window_end)`` on the slot instead of being unrolled, and a
+            :class:`~nemo.collections.speechlm2.parts.script_compressor.WindowCompressor`
+            turns it into the slot's embedding.
 
     Returns:
         PackedChunkExample.
@@ -308,6 +321,7 @@ def build_packed_chunk_example(
     target_ids: List[int] = [IGNORE_INDEX] * P  # the spine is context only — no loss
     is_audio: List[bool] = [False] * P
     audio_frame_index: List[int] = [-1] * P
+    audio_window_end: List[int] = [-1] * P
 
     # --- branches ---
     for kc, ch in enumerate(chunks):  # kc: 0-based chunk index
@@ -317,7 +331,8 @@ def build_packed_chunk_example(
         win_end = frame_starts[kc] + ch.audio_len
         win_start = audio_window_start(kc, frame_starts, audio_history_chunks, win_end, audio_window_frames)
         window_frames = list(range(win_start, win_end))
-        window_len = len(window_frames)
+        # Compressed: the branch holds ONE audio slot, however wide the window.
+        window_len = 1 if compress_audio else len(window_frames)
 
         branch_words = list(ch.target_ids)
         if ch.gate_id is not None:
@@ -326,13 +341,18 @@ def build_packed_chunk_example(
         # branch tokens: <vs> [window audio] <ve> [gate] [branch_words] <eot>
         branch_tokens: List[int] = [vision_start_id] + [AUDIO_TOKEN_IDX] * window_len + [vision_end_id]
         branch_is_audio: List[bool] = [False] + [True] * window_len + [False]
-        branch_frame_idx: List[int] = [-1] + window_frames + [-1]
+        branch_frame_idx: List[int] = [-1] + ([win_start] if compress_audio else window_frames) + [-1]
+        branch_win_end: List[int] = [-1] * len(branch_tokens)
+        if compress_audio:
+            branch_win_end[1] = win_end
         branch_tokens.extend(branch_words)
         branch_is_audio.extend([False] * len(branch_words))
         branch_frame_idx.extend([-1] * len(branch_words))
+        branch_win_end.extend([-1] * len(branch_words))
         branch_tokens.append(eot_id)
         branch_is_audio.append(False)
         branch_frame_idx.append(-1)
+        branch_win_end.append(-1)
 
         # Next-token targets: <ve> predicts branch_words[0], word i predicts word
         # i+1, and the last word predicts eot. <vs>/audio/<ve>/eot are not
@@ -355,6 +375,7 @@ def build_packed_chunk_example(
         target_ids.extend(next_targets)
         is_audio.extend(branch_is_audio)
         audio_frame_index.extend(branch_frame_idx)
+        audio_window_end.extend(branch_win_end)
 
     # The continuous scheme can push early branches below zero. RoPE depends only
     # on differences, so lifting every position by a constant is a no-op for the
@@ -373,6 +394,7 @@ def build_packed_chunk_example(
         is_audio=torch.tensor(is_audio, dtype=torch.bool),
         audio_frame_index=torch.tensor(audio_frame_index, dtype=torch.long),
         spine_len=P,
+        audio_window_end=torch.tensor(audio_window_end, dtype=torch.long) if compress_audio else None,
     )
 
 
@@ -833,6 +855,7 @@ class BatchedPackedChunk:
     audio_frame_index: Tensor  # (B, T) global encoder-frame index at audio slots, -1 elsewhere
     valid: Tensor  # (B, T) bool, False at right-padding
     spine_lens: Tensor  # (B,)
+    audio_window_end: Optional[Tensor] = None  # (B, T) exclusive window end at compressed audio slots
 
 
 def collate_packed_chunk_examples(examples: List[PackedChunkExample], pad_id: int) -> BatchedPackedChunk:
@@ -866,6 +889,11 @@ def collate_packed_chunk_examples(examples: List[PackedChunkExample], pad_id: in
         audio_frame_index=_pad([e.audio_frame_index for e in examples], -1, torch.long),
         valid=valid,
         spine_lens=torch.tensor([e.spine_len for e in examples], dtype=torch.long),
+        audio_window_end=(
+            _pad([e.audio_window_end for e in examples], -1, torch.long)
+            if all(e.audio_window_end is not None for e in examples)
+            else None
+        ),
     )
 
 
@@ -1290,6 +1318,7 @@ class SeparateChunkExample:
     audio_frame_index: Tensor
     branch_start: int
     position_ids: Tensor
+    audio_window_end: Optional[Tensor] = None
 
 
 def build_separate_chunk_examples(
@@ -1303,6 +1332,7 @@ def build_separate_chunk_examples(
     audio_window_frames: int = 0,
     gate_in_history: bool = False,
     position_scheme: str = BRANCH_SCHEME,
+    compress_audio: bool = False,
 ) -> List[SeparateChunkExample]:
     """Build the standalone per-chunk examples the packed layout must reproduce.
 
@@ -1328,7 +1358,7 @@ def build_separate_chunk_examples(
         win_end = frame_starts[kc] + ch.audio_len
         win_start = audio_window_start(kc, frame_starts, audio_history_chunks, win_end, audio_window_frames)
         window_frames = list(range(win_start, win_end))
-        window_len = len(window_frames)
+        window_len = 1 if compress_audio else len(window_frames)
 
         branch_words = list(ch.target_ids)
         if ch.gate_id is not None:
@@ -1338,13 +1368,18 @@ def build_separate_chunk_examples(
 
         ids = prefix + [vision_start_id] + [AUDIO_TOKEN_IDX] * window_len + [vision_end_id]
         aud = [False] * len(prefix) + [False] + [True] * window_len + [False]
-        fidx = [-1] * len(prefix) + [-1] + window_frames + [-1]
+        fidx = [-1] * len(prefix) + [-1] + ([win_start] if compress_audio else window_frames) + [-1]
+        wend = [-1] * len(ids)
+        if compress_audio:
+            wend[len(prefix) + 1] = win_end
         ids.extend(branch_words)
         aud.extend([False] * len(branch_words))
         fidx.extend([-1] * len(branch_words))
+        wend.extend([-1] * len(branch_words))
         ids.append(eot_id)
         aud.append(False)
         fidx.append(-1)
+        wend.append(-1)
 
         # Positions: history keeps 0..pref-1; the branch starts per the scheme.
         b0 = branch_position_start(len(prefix), window_len, position_scheme)
@@ -1367,6 +1402,7 @@ def build_separate_chunk_examples(
                 audio_frame_index=torch.tensor(fidx, dtype=torch.long),
                 branch_start=branch_start,
                 position_ids=torch.tensor(_sep_positions, dtype=torch.long),
+                audio_window_end=torch.tensor(wend, dtype=torch.long) if compress_audio else None,
             )
         )
         history.extend(spine_contribution(ch, gate_in_history))
@@ -1418,6 +1454,7 @@ def batched_stream_decode_script(
     emission_penalty_lambda: float = 0.0,
     emission_penalty: Optional[Sequence[float]] = None,
     position_scheme: str = BRANCH_SCHEME,
+    window_compressor: Optional[Callable[[Tensor, Tensor], Tensor]] = None,
     chat_fusion=None,
     fusion_lam: float = 0.5,
     fusion_margin_threshold: float = float("inf"),
@@ -1460,6 +1497,11 @@ def batched_stream_decode_script(
         max_new_tokens: max tokens decoded per chunk per stream.
         audio_history_chunks: ``M`` — must match the training setting.
         audio_window_frames: ``F`` — fixed-frame window; must match training.
+        window_compressor: if given, each branch's window is collapsed to ONE audio
+            slot by ``window_compressor(frames (N, W, H), valid (N, W)) -> (N, 1, H)``
+            instead of being unrolled. Must be the module training used. Frames past
+            the end of the real audio (the final partial chunk) are marked invalid,
+            matching the model's training-side mask.
         max_history_tokens: if ``> 0``, cap the CONDITIONING history to the most
             recent N emitted tokens (the instruction is always kept). Bounds the
             per-chunk prefill so cost is linear rather than quadratic in
@@ -1617,6 +1659,8 @@ def batched_stream_decode_script(
         chunk_frames: List[Tensor] = []
         histories: List[List[int]] = []
         history_limit = rolling_history_tokens or max_history_tokens
+        win_frames: List[Tensor] = []  # compress mode: raw windows, compressed in one batch below
+        win_valid: List[int] = []
         for b in active:
             win_end = (k + 1) * chunk_size
             # Same rule as the training packer, via the shared helper, so the
@@ -1630,8 +1674,13 @@ def batched_stream_decode_script(
             # silence. A raw slice here would truncate that tail, changing both the
             # audio-token count and the end-of-audio cue relative to training.
             want = win_end - win_start
+            n_real = int(fr.shape[0])
             if fr.shape[0] < want:
                 fr = torch.cat([fr, fr.new_zeros(want - fr.shape[0], fr.shape[1])], dim=0)
+            if window_compressor is not None:
+                win_frames.append(fr)
+                win_valid.append(n_real)
+                fr = fr[:1]  # placeholder, replaced by the compressed slot below
             c = int(fr.shape[0])
 
             hist = emitted[b]
@@ -1646,6 +1695,16 @@ def batched_stream_decode_script(
                 + [vision_end_id]
             )
             chunk_frames.append(fr)
+
+        if window_compressor is not None:
+            wmax = max(int(w.shape[0]) for w in win_frames)
+            wf = torch.zeros(na, wmax, H, dtype=dtype, device=device)
+            wv = torch.zeros(na, wmax, dtype=torch.bool, device=device)
+            for i, (w, nv) in enumerate(zip(win_frames, win_valid)):
+                wf[i, : w.shape[0]] = w
+                wv[i, :nv] = True
+            z = window_compressor(wf, wv)  # (na, 1, H)
+            chunk_frames = [z[i] for i in range(na)]
 
         cache, logits, attn_running, cur_pos = prefill(seqs, chunk_frames, [0] * na)
 

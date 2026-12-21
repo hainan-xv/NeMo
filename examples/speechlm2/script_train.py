@@ -268,6 +268,7 @@ def train(cfg):
     for key in (
         "audio_history_chunks",
         "audio_window_frames",
+        "compress_audio",
         "twod_layout",
         "prompt_control",
         "prompt_include_chunk_size",

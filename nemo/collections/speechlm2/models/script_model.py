@@ -43,6 +43,7 @@ from nemo.collections.speechlm2.parts.script import (
 )
 from nemo.collections.speechlm2.parts.script_attention import script_attention_plan
 from nemo.collections.speechlm2.parts.script_banded import NEG_INF, banded_forward, span_scores
+from nemo.collections.speechlm2.parts.script_compressor import WindowCompressor
 from nemo.collections.speechlm2.parts.script_fsm import fsm_stream_decode_script, streaming_encode_frames
 from nemo.collections.speechlm2.parts.script_prompt import (
     ScriptControls,
@@ -70,6 +71,14 @@ class ScriptSTTModelConfig(StreamingSTTModelConfig):
             of ``F`` frames ending at its chunk boundary, so the acoustic context
             is constant regardless of chunk size. Takes precedence over
             ``audio_history_chunks``. MUST equal ``data.dataset.audio_window_frames``.
+        compress_audio: collapse every branch's audio window (chunk + history, or
+            ``audio_window_frames``) into ONE LLM slot with a trainable
+            :class:`~nemo.collections.speechlm2.parts.script_compressor.WindowCompressor`
+            sitting between the (projected) encoder output and the LLM. Branch
+            length no longer depends on the window, so the window can be made much
+            larger for free. MUST equal ``data.dataset.compress_audio``. Flat
+            layout and forced loss only. ``compressor_dim`` / ``compressor_heads``
+            size its attention.
         twod_layout: train with the 2-D layout (spine forwarded once, branches on
             a batch axis) instead of one flat packed sequence. Provably identical
             -- see ``test_parity_twod_vs_flat`` and its gradient counterpart --
@@ -185,6 +194,9 @@ class ScriptSTTModelConfig(StreamingSTTModelConfig):
     logit_chunk: int = 0
     audio_history_chunks: int = 0
     audio_window_frames: int = 0
+    compress_audio: bool = False
+    compressor_dim: int = 1024
+    compressor_heads: int = 8
     twod_layout: bool = False
     twod_branch_micro_batch: int = 0
     attn_backend: str = "dense"
@@ -450,6 +462,21 @@ class ScriptSTTModel(StreamingSTTModel):
         self._audio_history_chunks = max(int(self.core_cfg.audio_history_chunks), 0)
         self._audio_window_frames = max(int(self.core_cfg.audio_window_frames), 0)
         self._twod_layout = bool(self.core_cfg.twod_layout)
+        self._compress_audio = bool(self.core_cfg.compress_audio)
+        self.audio_compressor = None
+        if self._compress_audio:
+            if self._twod_layout:
+                raise ValueError("compress_audio requires twod_layout=false (flat layout only for now)")
+            if str(self.core_cfg.loss_type or "forced").lower() != "forced":
+                raise ValueError("compress_audio supports loss_type='forced' only for now")
+            if bool(self.core_cfg.bidirectional_audio):
+                raise ValueError("compress_audio makes the audio a single slot; bidirectional_audio is meaningless")
+            self.audio_compressor = WindowCompressor(
+                hidden=int(self.llm.config.hidden_size),
+                n_q=1,
+                dim=int(self.core_cfg.compressor_dim),
+                num_heads=int(self.core_cfg.compressor_heads),
+            )
         self._loss_type = str(self.core_cfg.loss_type or "forced").lower()
         if self._loss_type not in ("forced", "banded"):
             raise ValueError(f"loss_type must be 'forced' or 'banded', got {self.core_cfg.loss_type!r}")
@@ -674,8 +701,55 @@ class ScriptSTTModel(StreamingSTTModel):
         audio_at = torch.gather(audio_embs, dim=1, index=gather_idx)  # (B, L, H)
         return torch.where(audio_mask.unsqueeze(-1), audio_at, text_embeds)
 
+    def _build_input_embeds_compressed(
+        self, input_tokens: Tensor, audios: Tensor, audio_lens: Tensor, window_start: Tensor, window_end: Tensor
+    ) -> Tensor:
+        """Fill each branch's single audio slot with the compressor's summary of its window.
+
+        ``window_start`` / ``window_end`` are per-token (B, L), meaningful at audio
+        slots: the half-open global encoder-frame range the slot stands for. Frames
+        at or past the utterance's real encoder length are marked invalid, which is
+        what the decoder does for the final partial chunk.
+        """
+        audio_mask = input_tokens == AUDIO_TOKEN_IDX
+        text_tokens = input_tokens.where(~audio_mask, torch.zeros_like(input_tokens))
+        text_embeds = self._embed_tokens(text_tokens)  # (B, L, H)
+        audio_embs, enc_lens = self.perception(input_signal=audios, input_signal_length=audio_lens)  # (B, T_enc, H)
+        b_idx, l_idx = audio_mask.nonzero(as_tuple=True)
+        if b_idx.numel() == 0:
+            return text_embeds
+        lo, hi = window_start[b_idx, l_idx], window_end[b_idx, l_idx]  # (N,)
+        W = int((hi - lo).max().item())
+        offs = torch.arange(W, device=lo.device)
+        fidx = lo[:, None] + offs[None, :]  # (N, W)
+        valid = (offs[None, :] < (hi - lo)[:, None]) & (fidx < enc_lens[b_idx][:, None])
+        frames = audio_embs[b_idx[:, None], fidx.clamp(max=audio_embs.shape[1] - 1)]  # (N, W, H)
+        cdtype = next(self.audio_compressor.parameters()).dtype
+        z = self.audio_compressor(frames.to(cdtype), valid)[:, 0]  # (N, H)
+        out = text_embeds.clone()
+        out[b_idx, l_idx] = z.to(out.dtype)
+        return out
+
+    def _window_compressor_fn(self):
+        """Decoder-side handle on the compressor: ``(N, W, H), (N, W) -> (N, 1, H)``."""
+        if self.audio_compressor is None:
+            return None
+        comp = self.audio_compressor
+
+        def fn(frames: Tensor, valid: Tensor) -> Tensor:
+            p = next(comp.parameters())
+            return comp(frames.to(p.dtype), valid).to(frames.dtype)
+
+        return fn
+
     def _script_input_embeds(self, batch: ScriptBatch) -> Tensor:
         """Interleave encoder frames into the packed ``AUDIO_TOKEN_IDX`` slots."""
+        if self._compress_audio:
+            if batch.audio_window_end is None:
+                raise ValueError("compress_audio is on but the batch has no audio_window_end; set data compress_audio")
+            return self._build_input_embeds_compressed(
+                batch.input_tokens, batch.audios, batch.audio_lens, batch.audio_frame_index, batch.audio_window_end
+            )
         if batch.audio_frame_index is not None:
             return self._build_input_embeds_indexed(
                 batch.input_tokens, batch.audios, batch.audio_lens, batch.audio_frame_index
@@ -2529,6 +2603,8 @@ class ScriptSTTModel(StreamingSTTModel):
                 "per-stream rather than per-chunk, so a chunk index would be meaningless."
             )
         self._reject_fsm_with_bidirectional_audio(state_machine)
+        if state_machine and self._compress_audio:
+            raise ValueError("compress_audio is not supported by the state-machine decoder")
         decode_fn = fsm_stream_decode_script if state_machine else batched_stream_decode_script
         if chat_fusion is not None and state_machine:
             # The FSM decoder has its own emission logic and no fusion hook, so it
@@ -2570,6 +2646,7 @@ class ScriptSTTModel(StreamingSTTModel):
             audio_window_frames=self._audio_window_frames,
             max_history_tokens=max_history_tokens,
             chat_fusion=chat_fusion,
+            **({"window_compressor": self._window_compressor_fn()} if self._compress_audio else {}),
             fusion_lam=fusion_lam,
             fusion_margin_threshold=fusion_margin_threshold,
             fusion_stats=fusion_stats,

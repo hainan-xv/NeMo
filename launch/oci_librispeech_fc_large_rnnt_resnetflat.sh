@@ -1,0 +1,217 @@
+#!/bin/bash
+#SBATCH -A nemotron_speechprod_asr
+#SBATCH -J nemotron_speech_asr:oci-librispeech-fc-large-rnnt-resnetflat
+#SBATCH -p batch
+#SBATCH -N 2
+#SBATCH --gpus-per-node=8
+#SBATCH -t 04:00:00
+#SBATCH --exclusive
+#SBATCH --overcommit
+#SBATCH --mem=0
+#SBATCH --mail-type=FAIL
+#SBATCH --ntasks-per-node=8
+#SBATCH --output=slurm_out/%x=%j --error=slurm_out/%x=%j
+#
+# IMAGE-MODEL PRE-ENCODER VARIANT: identical to oci_librispeech_fc_large_rnnt.sh (same data, tokenizer, schedule, RNN-T decoder/joint, 17x512
+# FastConformer layers) EXCEPT the dw_striding conv subsampling is replaced by a ResNet-18-style 2D CNN over the 80x T log-mel "image"
+# (nemo/collections/asr/parts/submodules/image_frontend.py): stem + 4 stages x 2 residual blocks, widths 32/64/128/256, 8x time downsampling,
+# and the frequency axis FLATTENS channels x frequency (control) before a linear to d_model. Encoder subsampling=`resnet2d_flatten`.
+#
+# ---------------------------------------------------------------------------
+# STANDARD FastConformer-Large RNN-T (115 M, non-streaming), trained FROM SCRATCH on LibriSpeech 960 h, 2 nodes (16x A100-80GB).
+#
+#   sbatch launch/oci_librispeech_fc_large_rnnt_resnetflat.sh
+#
+# Deliberately the stock recipe: examples/asr/conf/fastconformer/fast-conformer_transducer_bpe.yaml (d_model 512, 17 layers, 8 heads,
+# 8x depthwise-striding subsampling, full-context attention, 80-bin log-mel, RNNTDecoder 1x640 + RNNTJoint 640, SpecAugment 2x27 / 10x0.05)
+# trained by examples/asr/asr_transducer/speech_to_text_rnnt_bpe.py with the plain RNN-T loss. No Granary, no alignments, no CHAT/SCRIPT code.
+#
+# DATA   launch/data/librispeech_960h_oci.yaml: NeMo_ASR_SET v4.0 LibriSpeech tarred shards (train-clean-100/360, train-other-500), original
+#        lowercase unpunctuated transcripts. Read through Lhotse with dynamic bucketing.
+# TOKEN  1024-piece SentencePiece BPE trained on those same transcripts (built once by the prep step, then reused from a stable dir).
+# VAL    LibriSpeech dev-clean + dev-other (librispeech_eval/librivox-dev-*.json, 2703+2864 utts) merged into ONE manifest -> one val_wer.
+#        Test sets are never used for monitoring or checkpoint selection.
+# PARTITION: OCI has no `interactive` partition (sinfo: batch, batch_long, cpu, cpu_datamover), so this goes to plain `batch`, 2 nodes.
+# The wall limit is 4 h; the run exits COMPLETED at max_time_per_run just under it and RESUMES from its last checkpoint when resubmitted.
+# Nothing here resubmits it (no --dependency chain, no loop): auto.sh owns that, and it only tracks arms that existed when it started.
+#
+# SCHEDULE  global batch = 16 GPUs x BATCH_DURATION s x ACCUM = ~16,000 s (~1.3 k utterances), ~215 steps per 960 h epoch.
+#           AdamW lr 2e-3, 3000 warmup steps, cosine to lr/10, MAX_STEPS 500000. All overridable via env.
+# ---------------------------------------------------------------------------
+
+GPUS_PER_NODE=8
+LUSTRE=/lustre/fsw/portfolios/nemotron
+HEH=/lustre/fsw/portfolios/llmservice/users/heh
+COREAI=/lustre/fsw/portfolios/coreai
+MYDIR=${LUSTRE}/users/hainanx
+
+PROJECT_NAME="${PROJECT_NAME:-LibriSpeechFCRNNT}"
+EXP_NAME="${EXP_NAME:-oci_librispeech_fc_large_rnnt_resnetflat}"
+CONTAINER="${CONTAINER:-${HEH}/containers/nemo-26.02-streaming-speechlm.sqsh}"
+CODE_DIR="${CODE_DIR:-${MYDIR}/NeMo_SCRIPT_cc}"
+
+CONFIG_PATH=/code/examples/asr/conf/fastconformer
+CONFIG_NAME=fast-conformer_transducer_bpe
+TRAIN_INPUT_CFG=/code/launch/data/librispeech_960h_oci.yaml
+
+# Stable dirs OUTSIDE the per-EXP results tree, so a fresh EXP_NAME reuses them.
+TOKENIZER_DIR="${TOKENIZER_DIR:-${MYDIR}/tokenizers/librispeech_spe_bpe_1024}"
+VAL_DIR="${VAL_DIR:-${MYDIR}/data/librispeech_val}"
+LS_EVAL=${COREAI}/projects/coreai_dlalgo_ci/data/ASR/librispeech_eval
+LS_MANIFESTS=${COREAI}/projects/coreai_dlalgo_ci/data/ASR/NeMo_ASR_SET/English/v4.0/LibriSpeech
+
+VOCAB_SIZE="${VOCAB_SIZE:-1024}"
+BATCH_DURATION="${BATCH_DURATION:-1000}"
+ACCUM="${ACCUM:-1}"   # 2 nodes x 8 GPUs: accum 1 keeps the global batch of the old 1-node accum-2 setting
+NUM_BUCKETS="${NUM_BUCKETS:-30}"
+LR="${LR:-2e-3}"
+MIN_LR="${MIN_LR:-2e-4}"
+WARMUP_STEPS="${WARMUP_STEPS:-3000}"
+MAX_STEPS="${MAX_STEPS:-500000}"
+EPOCH_STEPS="${EPOCH_STEPS:-1000}"        # validate/checkpoint every this many MICRO-batches (= EPOCH_STEPS/ACCUM optimizer steps)
+NUM_WORKERS="${NUM_WORKERS:-8}"
+MAX_TIME_PER_RUN="${MAX_TIME_PER_RUN:-00:03:55:00}"
+
+RESULTS_DIR=${MYDIR}/results/${PROJECT_NAME}/${EXP_NAME}
+HFCACHE=${MYDIR}/hf_cache
+mkdir -p "$RESULTS_DIR" "$HFCACHE" slurm_out
+OUTFILE=${RESULTS_DIR}/slurm-%j-%n.out
+ERRFILE=${RESULTS_DIR}/error-%j-%n.out
+
+read_required_token() {
+    [[ -r "$1" ]] || { echo "ERROR: required token file is missing or unreadable: $1" >&2; exit 1; }
+    tr -d '\r\n' < "$1"
+}
+WANDB="$(read_required_token "$HOME/.wandb_token")"
+# The corporate key defaults to the `nvidia` entity; pin the personal one explicitly.
+WANDB_ENTITY_NAME="${WANDB_ENTITY_NAME:-hainanx}"
+
+MOUNTS="--container-mounts=${CODE_DIR}:/code,${RESULTS_DIR}:/results,${HFCACHE}:/hfcache,${LUSTRE}:${LUSTRE},${COREAI}:${COREAI},${HEH}:${HEH}"
+
+# ---------------------------------------------------------------------------
+# STEP 1 (one task): tokenizer + validation manifest. Idempotent; the training step below assumes both exist.
+# ---------------------------------------------------------------------------
+read -r -d '' prep <<EOF
+set -e
+cd /code && export PYTHONPATH="/code/.:\${PYTHONPATH}"
+if [ -s '${TOKENIZER_DIR}/tokenizer.model' ]; then
+  echo '==> reusing tokenizer ${TOKENIZER_DIR}'
+else
+  echo '==> building the ${VOCAB_SIZE}-piece BPE tokenizer from the LibriSpeech 960h transcripts'
+  mkdir -p '${TOKENIZER_DIR}'
+  python - <<'PY'
+import glob, json
+n = 0
+with open('${TOKENIZER_DIR}/train_text.txt', 'w') as out:
+    for sub in ('train-clean-100', 'train-clean-360', 'train-other-500'):
+        for p in sorted(glob.glob('${LS_MANIFESTS}/%s/en/sharded_manifests/manifest_*.json' % sub)):
+            for line in open(p):
+                t = json.loads(line)['text'].strip()
+                if t:
+                    out.write(t + '\n'); n += 1
+print('transcripts written:', n)
+assert n > 250000, 'expected ~281k LibriSpeech training utterances, got %d' % n
+PY
+  python scripts/tokenizers/process_asr_text_tokenizer.py --data_file='${TOKENIZER_DIR}/train_text.txt' --data_root='${TOKENIZER_DIR}/_build' \
+      --vocab_size=${VOCAB_SIZE} --tokenizer=spe --spe_type=bpe --spe_character_coverage=1.0 --log
+  cp '${TOKENIZER_DIR}/_build/tokenizer_spe_bpe_v${VOCAB_SIZE}/'* '${TOKENIZER_DIR}/'
+  test -s '${TOKENIZER_DIR}/tokenizer.model'
+fi
+if [ -s '${VAL_DIR}/val_dev_clean_other.json' ]; then
+  echo '==> reusing validation manifest ${VAL_DIR}/val_dev_clean_other.json'
+else
+  echo '==> building the merged dev-clean + dev-other validation manifest'
+  mkdir -p '${VAL_DIR}'
+  python - <<'PY'
+import json, os, re
+n = 0
+with open('${VAL_DIR}/val_dev_clean_other.json', 'w') as out:
+    for split in ('dev-clean', 'dev-other'):
+        for line in open('${LS_EVAL}/librivox-%s.json' % split):
+            d = json.loads(line)
+            text = re.sub(r"[^a-z' ]", ' ', d['text'].lower())
+            text = ' '.join(text.split())
+            wav = d['audio_filepath'].replace('/data/ASR/librispeech_eval', '${LS_EVAL}')
+            assert os.path.isfile(wav), wav
+            out.write(json.dumps({'audio_filepath': wav, 'duration': d['duration'], 'text': text}) + '\n'); n += 1
+print('validation utterances:', n)
+assert n == 5567, n
+PY
+fi
+EOF
+
+srun --ntasks=1 --nodes=1 -o "${RESULTS_DIR}/prep-%j.out" -e "${RESULTS_DIR}/prep-error-%j.out" \
+    --container-image="$CONTAINER" $MOUNTS bash -c "${prep}" || { echo "ERROR: prep step failed; see ${RESULTS_DIR}/prep-error-*.out" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# STEP 2: training.
+# ---------------------------------------------------------------------------
+read -r -d '' cmd <<EOF
+echo "*******STARTING********" \
+&& echo "*** FastConformer-Large RNN-T, LibriSpeech 960h, from scratch, ${SLURM_JOB_NUM_NODES:-1} node(s) ***" \
+&& echo "*** batch=${GPUS_PER_NODE}x${BATCH_DURATION}s x accum ${ACCUM}; lr=${LR}->${MIN_LR} warmup=${WARMUP_STEPS} max_steps=${MAX_STEPS} ***" \
+&& nvidia-smi \
+&& export WANDB_API_KEY=${WANDB} WANDB_ENTITY=${WANDB_ENTITY_NAME} \
+&& cd /code && export PYTHONPATH="/code/.:\${PYTHONPATH}" \
+&& echo "CODE COMMIT:" && git rev-parse HEAD \
+&& export HF_HOME="/hfcache/" HF_HUB_OFFLINE=1 HYDRA_FULL_ERROR=1 \
+&& export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+&& export PYTORCH_ALLOC_CONF=expandable_segments:True \
+&& export TORCH_NCCL_TIMEOUT_SEC=3600 TORCH_NCCL_ENABLE_MONITORING=0 NCCL_IB_TIMEOUT=22 NCCL_IB_RETRY_CNT=10 \
+&& python /code/examples/asr/asr_transducer/speech_to_text_rnnt_bpe.py \
+    --config-path=${CONFIG_PATH} \
+    --config-name=${CONFIG_NAME} \
+    name=${EXP_NAME} \
+    model.tokenizer.dir=${TOKENIZER_DIR} \
+    model.tokenizer.type=bpe \
+    model.encoder.subsampling=resnet2d_flatten \
+    model.encoder.subsampling_conv_channels=32 \
+    ++model.train_ds.use_lhotse=true \
+    ++model.train_ds.input_cfg=${TRAIN_INPUT_CFG} \
+    model.train_ds.manifest_filepath=null \
+    model.train_ds.batch_size=null \
+    ++model.train_ds.batch_duration=${BATCH_DURATION} \
+    ++model.train_ds.use_bucketing=true \
+    ++model.train_ds.num_buckets=${NUM_BUCKETS} \
+    ++model.train_ds.bucket_buffer_size=30000 \
+    ++model.train_ds.shard_seed=randomized \
+    ++model.train_ds.force_iterable_dataset=true \
+    ++model.train_ds.seed=42 \
+    model.train_ds.shuffle=true \
+    model.train_ds.num_workers=${NUM_WORKERS} \
+    ++model.validation_ds.use_lhotse=true \
+    model.validation_ds.manifest_filepath=${VAL_DIR}/val_dev_clean_other.json \
+    model.validation_ds.batch_size=16 \
+    model.validation_ds.num_workers=4 \
+    model.optim.lr=${LR} \
+    model.optim.sched.min_lr=${MIN_LR} \
+    model.optim.sched.warmup_steps=${WARMUP_STEPS} \
+    trainer.devices=${GPUS_PER_NODE} \
+    trainer.num_nodes=\${SLURM_JOB_NUM_NODES} \
+    trainer.accelerator=gpu \
+    trainer.max_epochs=-1 \
+    trainer.max_steps=${MAX_STEPS} \
+    ++trainer.limit_train_batches=${EPOCH_STEPS} \
+    trainer.val_check_interval=${EPOCH_STEPS} \
+    trainer.accumulate_grad_batches=${ACCUM} \
+    trainer.gradient_clip_val=1.0 \
+    trainer.precision=bf16-mixed \
+    ++trainer.use_distributed_sampler=false \
+    trainer.log_every_n_steps=50 \
+    ++exp_manager.exp_dir=/results/ \
+    ++exp_manager.name=${EXP_NAME} \
+    ++exp_manager.max_time_per_run=${MAX_TIME_PER_RUN} \
+    ++exp_manager.resume_if_exists=true \
+    ++exp_manager.resume_ignore_no_checkpoint=true \
+    ++exp_manager.create_tensorboard_logger=false \
+    ++exp_manager.create_checkpoint_callback=true \
+    ++exp_manager.checkpoint_callback_params.monitor=val_wer \
+    ++exp_manager.checkpoint_callback_params.mode=min \
+    ++exp_manager.checkpoint_callback_params.save_top_k=5 \
+    ++exp_manager.create_wandb_logger=true \
+    ++exp_manager.wandb_logger_kwargs.name=${EXP_NAME} \
+    ++exp_manager.wandb_logger_kwargs.project=${PROJECT_NAME} \
+    ++exp_manager.wandb_logger_kwargs.entity=${WANDB_ENTITY_NAME}
+EOF
+
+srun -o "$OUTFILE" -e "$ERRFILE" --container-image="$CONTAINER" $MOUNTS bash -c "${cmd}"

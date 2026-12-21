@@ -37,6 +37,7 @@ from nemo.collections.asr.parts.submodules.multi_head_attention import (
     RoPEMultiHeadAttention,
     RotaryPositionalEncoding,
 )
+from nemo.collections.asr.parts.submodules.image_frontend import ResNetSubsampling
 from nemo.collections.asr.parts.submodules.subsampling import (
     ConvSubsampling,
     StackingSubsampling,
@@ -411,6 +412,15 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                     feat_in=feat_in,
                     feat_out=d_model,
                     norm=True if subsampling == 'stacking_norm' else False,
+                )
+            elif subsampling in ['resnet2d', 'resnet2d_mean', 'resnet2d_flatten']:
+                # ResNet-18-style image model over the feature map; frequency collapsed by attention (default), mean or flatten.
+                self.pre_encode = ResNetSubsampling(
+                    feat_in=feat_in,
+                    feat_out=d_model,
+                    conv_channels=32 if subsampling_conv_channels == d_model else subsampling_conv_channels,
+                    freq_pool={'resnet2d': 'attn', 'resnet2d_mean': 'mean', 'resnet2d_flatten': 'flatten'}[subsampling],
+                    subsampling_factor=subsampling_factor,
                 )
             else:
                 self.pre_encode = ConvSubsampling(
