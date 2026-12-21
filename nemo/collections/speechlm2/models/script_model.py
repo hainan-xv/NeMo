@@ -363,6 +363,16 @@ class ScriptSTTModelConfig(StreamingSTTModelConfig):
     train_wer_max_utts: int = 4
 
 
+def _top_level_mask(masks):
+    """The mask to hand the LLM itself when ``_per_layer_masks`` is active.
+
+    ``_training_attention`` returns a ``(local, full)`` pair when layers are modality-local. Every decoder layer is then
+    wrapped to substitute its own mask, so the top-level argument only has to be a valid mask for HF's preprocessing:
+    the FULL one. Passing the pair itself is refused by ``_llm_forward``.
+    """
+    return masks[1] if isinstance(masks, tuple) else masks
+
+
 def _mask_substituting_forward(orig_forward, mask):
     """Wrap a decoder layer so it always sees ``mask`` as its attention mask.
 
@@ -1547,7 +1557,7 @@ class ScriptSTTModel(StreamingSTTModel):
         ):
             out = self._llm_forward(
                 inputs_embeds=embeds,
-                attention_mask=mask,
+                attention_mask=_top_level_mask(mask),
                 position_ids=sub.position_ids,
                 use_cache=False,
                 output_hidden_states=True,
@@ -1628,7 +1638,7 @@ class ScriptSTTModel(StreamingSTTModel):
         ):
             out = self._llm_forward(
                 inputs_embeds=input_embeds,
-                attention_mask=mask,
+                attention_mask=_top_level_mask(mask),
                 position_ids=batch.position_ids,
                 use_cache=False,
                 return_dict=True,
@@ -2246,7 +2256,7 @@ class ScriptSTTModel(StreamingSTTModel):
         ):
             out = self._llm_forward(
                 inputs_embeds=input_embeds,
-                attention_mask=mask,
+                attention_mask=_top_level_mask(mask),
                 position_ids=batch.position_ids,
                 use_cache=False,
                 return_dict=True,

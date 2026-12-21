@@ -313,3 +313,46 @@ def test_construction_guards():
         model(inputs_embeds=torch.randn(1, 3, model.config.hidden_size))
     for h in ml.handles:
         h.remove()
+
+
+def test_per_layer_masks_with_the_top_level_full_mask_matches_manual_substitution():
+    """The training call convention: a (local, full) pair, layers wrapped, and ONLY the full mask passed on top."""
+    import types
+
+    from nemo.collections.speechlm2.models.script_model import _top_level_mask
+
+    model = _tiny_qwen3()
+    ml, publish = _install(model, "bypass")
+    packed = _packed()
+    emb = _embeds(model, packed, torch.randn(int(packed.audio_frame_index.max()) + 1, model.config.hidden_size))
+    valid = torch.ones(1, packed.input_ids.numel(), dtype=torch.bool)
+    args = (packed.seg_ids[None], packed.order_ids[None], packed.prefix_len[None], valid)
+    full = build_script_mask(*args, torch.float32)
+    local = build_script_mask(
+        *args, torch.float32, is_audio=packed.is_audio[None], text_only=True, bidirectional_audio=False
+    )
+    ref = _forward(model, ml, publish, packed, emb)
+
+    fake = types.SimpleNamespace(
+        core_cfg=types.SimpleNamespace(modality_local_layers=K), _llm_core_layers=lambda: model.model.layers
+    )
+    pair = (local, full)
+    with publish(packed.is_audio[None]), ScriptSTTModel._per_layer_masks(fake, pair):
+        got = model(
+            inputs_embeds=emb[None], attention_mask=_top_level_mask(pair), position_ids=packed.position_ids[None]
+        ).logits[0]
+    torch.testing.assert_close(got, ref)
+    assert _top_level_mask(full) is full
+
+
+def test_every_per_layer_masks_call_site_passes_the_top_level_full_mask():
+    import inspect
+    import re
+
+    from nemo.collections.speechlm2.models import script_model
+
+    src = inspect.getsource(script_model.ScriptSTTModel)
+    blocks = re.findall(r"self\._per_layer_masks\(mask\),.*?return_dict=True,", src, flags=re.S)
+    assert len(blocks) == 3
+    for b in blocks:
+        assert "attention_mask=_top_level_mask(mask)" in b, b
