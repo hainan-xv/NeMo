@@ -1818,6 +1818,22 @@ class StreamingSTTModel(LightningModule, HFHubMixin):
         # keep att_context_size_all length 1 — otherwise the encoder's training
         # forward would randomly pick a look-ahead, overriding this per-batch value.
         encoder.att_context_size = new_ctx
+        # Say what the encoder will actually use, once per distinct value (this runs every batch). The config's
+        # att_context_size[1] is only a placeholder unless att_context_exact is on, so without this line the real
+        # right context never appears in a run's log.
+        if getattr(self, "_logged_att_ctx", None) != (tuple(new_ctx), llm_chunk):
+            logging.info(
+                "Encoder attention context set to %s (left=%d, right=%d) for llm_chunk_size=%d, encoder_chunk_size=%s, "
+                "style=%s, exact=%s",
+                new_ctx,
+                left,
+                right,
+                llm_chunk,
+                int(chunk_size),
+                getattr(encoder, "att_context_style", None),
+                exact_context,
+            )
+            self._logged_att_ctx = (tuple(new_ctx), llm_chunk)
         if exact_context and not getattr(self, "_logged_exact_att_context", False):
             logging.info(
                 "Exact encoder attention active: context=%s style=%s llm_chunk_size=%s",

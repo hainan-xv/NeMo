@@ -276,6 +276,23 @@ class TestEncoderAttContext:
             StreamingSTTModel._set_encoder_att_context(s, cs)
             assert enc.att_context_size == [70, 7]
 
+    def test_logs_the_context_once_per_distinct_value(self, monkeypatch):
+        from nemo.collections.speechlm2.models import streaming_stt_model as mod
+
+        lines = []
+        monkeypatch.setattr(mod.logging, "info", lambda msg, *a, **k: lines.append(msg % a if a else msg))
+        s, enc = self._mock()
+        s.core_cfg.att_context_size = [84, 1]  # the config's right slot is only a placeholder
+        for _ in range(3):
+            StreamingSTTModel._set_encoder_att_context(s, 14)
+        assert (
+            len(lines) == 1 and "[84, 13]" in lines[0] and "right=13" in lines[0] and "llm_chunk_size=14" in lines[0]
+        )
+        StreamingSTTModel._set_encoder_att_context(s, 28)
+        assert len(lines) == 2 and "right=27" in lines[1]
+        StreamingSTTModel._set_encoder_att_context(s, 14)  # back to a previous value is a new change, so it logs
+        assert len(lines) == 3
+
     def test_noop_when_att_context_unset(self):
         s, enc = self._mock()
         enc.att_context_size = [70, 7]
