@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH -A nemotron_speechprod_asr
-#SBATCH -J nemotron_speechprod_asr:qwen4b-c14-xattn-bidir70-lora-d0-dfw
+#SBATCH -J nemotron_speechprod_asr:qwen4b-c14-xattn-bidir70-left1-lora-d0-dfw
 #SBATCH -p batch
 #SBATCH -N 4
 #SBATCH --gpus-per-node=8
@@ -15,7 +15,7 @@
 #SBATCH --exclude=pool0-00407,pool0-01815
 
 # ----------------------------------------------------------------------------
-# THIS RUN (lora_d0): LoRA (q,k,v,o,gate,up,down) on EVERY layer of the text LLM, trained alongside the adapters and encoder
+# THIS RUN (left1_lora_d0): a token reads the audio of its OWN chunk only (xattn.left_chunks=1, as in left1_d0), AND LoRA (q,k,v,o,gate,up,down) on EVERY layer of the text LLM, trained alongside the adapters and encoder
 # (the pretrained LLM weights stay frozen; LoRA is a no-op at init). Adapters keep xattn_lr_mult; LoRA trains at the base LR.
 # All earlier xattn runs left the LLM entirely frozen. Delay 0 (the base bidir70 run used delay 3).
 # TWO-STREAM by gated cross-attention (XAttnSTTModel), chunk 14, BOUNDED BIDIRECTIONAL ENCODER (+-70 frames).
@@ -56,7 +56,7 @@ PROJECT_NAME="${PROJECT_NAME:-SpeechlmScript2}"
 
 CONFIG_PATH=/code/examples/speechlm2/conf
 CONFIG_NAME="${CONFIG_NAME:-cmp_script_distil}"
-EXP_NAME="${EXP_NAME:-qwen4b_c14_xattn_bidir70_lora_d0_dfw}"
+EXP_NAME="${EXP_NAME:-qwen4b_c14_xattn_bidir70_left1_lora_d0_dfw}"
 
 MAX_STEPS="${MAX_STEPS:-500000}"
 LR="${LR:-1e-4}"
@@ -182,6 +182,7 @@ echo "*******STARTING********" \
     ++model.xattn.num_rel=${XATTN_NUM_REL} \
     ++model.xattn.zero_init=out \
     ++model.xattn.encoder_window=[70,70] \
+    ++model.xattn.left_chunks=1 \
     +model.lora.task_type=CAUSAL_LM \
     +model.lora.r=${LORA_RANK} \
     +model.lora.lora_alpha=$((2 * LORA_RANK)) \
