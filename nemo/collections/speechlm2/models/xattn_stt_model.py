@@ -140,6 +140,18 @@ class XAttnSTTModel(ScriptSTTModel):
             num_rel=int(xcfg.get("num_rel", 8)),
         )
         n_train = freeze_except_adapters(self.llm, self.xattn)
+        # A `model.lora` block makes the parent install PEFT LoRA before this point; freezing "the whole LLM" above
+        # would freeze those weights too, so give them back. Without the block the LLM stays exactly frozen.
+        n_lora = 0
+        if "lora" in cfg:
+            for n_, p_ in self.llm.named_parameters():
+                if "lora_" in n_:
+                    p_.requires_grad_(True)
+                    n_lora += p_.numel()
+            if n_lora == 0:
+                raise ValueError("`model.lora` is set but the LLM has no LoRA parameters (did PEFT install it?)")
+            logging.info("XAttn: LoRA on the text LLM is trainable (+%.1fM params)", n_lora / 1e6)
+            n_train += n_lora
         # the embedding table is moved out of self.llm (see StreamingSTTModel._embed_tokens), so freeze it here too:
         # the text stream must stay exactly the pretrained LLM
         for p_ in self.embed_tokens.parameters():

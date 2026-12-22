@@ -101,6 +101,14 @@ When fixing a bug, always:
 3. Then fix the issue
 4. Verify the test passes
 
+## SCRIPT / streaming-ASR training rules
+
+- **Never add an emission delay when the encoder has full (or bidirectional-window) context.** For these runs set
+  `data.dataset.num_delay_frames=0`, `data.dataset.delay_candidates=[0]` and `++model.val_num_delay_frames=0`, and decode
+  at `NUM_DELAY_FRAMES=0`. A delay exists to buy right-context audio before a word is committed; an encoder that already
+  sees the right context gets nothing from it, and the user has ruled it out as a mistake. This covers the XAttn
+  bidir/`encoder_window` runs. Delay is for causal / chunk-limited streaming encoders only.
+
 ## Forbidden Operations
 
 - Never push directly to `main`

@@ -60,6 +60,53 @@ Each token carries the index of the chunk it belongs to (the instruction carries
 
 \paragraph{Visibility rule.} A token in chunk $k\ge0$ may attend exactly the audio frames of chunks $\le k$; instruction tokens attend no audio. Because a token's chunk is fixed by its own position, its hidden state never depends on later audio. Hence one teacher-forced pass over the whole sequence computes the same quantities as decoding chunk by chunk with a KV cache (verified by a unit test comparing the two).
 
+\section{Worked example}
+Take the utterance ``I have a shiba inu named Kooky.'' and suppose the aligner places its words in three chunks of 14 encoder frames each (frames $0$--$13$ = chunk 0, $14$--$27$ = chunk 1, $28$--$41$ = chunk 2):
+\begin{center}
+\begin{tabular}{ccc}\toprule
+chunk 0 & chunk 1 & chunk 2\\\midrule
+``I have a'' & ``shiba inu named'' & ``Kooky.''\\\bottomrule
+\end{tabular}
+\end{center}
+(Words are shown whole; the real model uses subword tokens. The assignment also includes the emission delay of 3 frames.)
+
+\paragraph{The two streams.} The LLM receives only the text sequence below. The audio is a separate array of 42 frames $a_0\dots a_{41}$ from the encoder; it is never placed in the LLM's sequence.
+\begin{center}
+\small
+\begin{tabular}{l|l|c|l|l}\toprule
+position & input token & chunk & frames its adapters may read & target (next token)\\\midrule
+0..$n$ & instruction tokens & $-1$ & none & ---\\\midrule
+& \texttt{<c>} (injected) & 0 & $a_{0..13}$ & I\\
+& I & 0 & $a_{0..13}$ & have\\
+& have & 0 & $a_{0..13}$ & a\\
+& a & 0 & $a_{0..13}$ & \texttt{<eot>}\\
+& \texttt{<eot>} & 0 & $a_{0..13}$ & --- (next \texttt{<c>} is injected)\\\midrule
+& \texttt{<c>} (injected) & 1 & $a_{0..27}$ & shiba\\
+& shiba & 1 & $a_{0..27}$ & inu\\
+& inu & 1 & $a_{0..27}$ & named\\
+& named & 1 & $a_{0..27}$ & \texttt{<eot>}\\
+& \texttt{<eot>} & 1 & $a_{0..27}$ & ---\\\midrule
+& \texttt{<c>} (injected) & 2 & $a_{0..41}$ & Kooky.\\
+& Kooky. & 2 & $a_{0..41}$ & \texttt{<eot>}\\
+& \texttt{<eot>} & 2 & $a_{0..41}$ & ---\\\bottomrule
+\end{tabular}
+\end{center}
+A chunk with no new words would be just \texttt{<c> <eot>}. All of this is one causal sequence, so it is trained in one forward pass. The visibility column is enforced by the cross-attention mask: the token \texttt{shiba} cannot see $a_{28..41}$, the audio of ``Kooky''.
+
+\paragraph{Streaming decode of the same utterance.}
+\begin{enumerate}
+  \item Prefill the instruction. Chunk 0 audio ($a_{0..13}$) arrives. Feed \texttt{<c>}; its state, with cross-attention onto chunk 0, predicts ``I''. Feed ``I'' $\to$ ``have'' $\to$ ``a'' $\to$ \texttt{<eot>}. The chunk is closed and the text is emitted.
+  \item Chunk 1 audio arrives. Feed \texttt{<c>}: its state can read $a_{0..27}$, so it sees the new frames (the relative-chunk bias tells it which ones are new) and predicts ``shiba''. Continue to ``inu'', ``named'', \texttt{<eot>}. The KV cache of chunk 0 is reused unchanged: those states never depended on later audio.
+  \item Chunk 2 audio arrives: \texttt{<c>} $\to$ ``Kooky.'' $\to$ \texttt{<eot>}.
+\end{enumerate}
+At each step the LLM runs on only a handful of text tokens; the 14 audio frames per chunk cost one cross-attention read per adapter, not 14 extra LLM positions.
+
+\paragraph{Contrast with an interleaved model.} An interleaved model would put the audio inside the same sequence, for example
+\begin{center}
+\texttt{[audio chunk 0] I have a [audio chunk 1] shiba inu named [audio chunk 2] Kooky.}
+\end{center}
+where each audio chunk is 14 embedded positions that flow through every LLM layer. Here the text keeps the same chunk-by-chunk schedule, but the audio positions are removed from the LLM and replaced by the cross-attention reads in the table.
+
 \section{Gated cross-attention adapter}
 Let $h\in\mathbb{R}^{T\times d}$ be the text hidden states after an LLM layer, $a\in\mathbb{R}^{F\times d}$ the projected audio frames, $c(i)$ the chunk of token $i$ and $c'(j)$ the chunk of frame $j$. Per head $m$:
 \begin{align}

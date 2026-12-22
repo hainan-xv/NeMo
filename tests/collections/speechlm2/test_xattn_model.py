@@ -626,3 +626,58 @@ def test_greedy_decode_chunk_ids_are_consistent_with_the_tokens():
     assert toks == plain
     for t, c in zip(toks, chunks):
         assert len(t) == len(c) and c == sorted(c)
+
+
+def _peft_parent_init(**core):
+    """Like ``_fake_parent_init`` but with PEFT LoRA on every linear of every layer, as the real parent installs it."""
+    from peft import LoraConfig, get_peft_model
+
+    base = _fake_parent_init(**core)
+
+    def init(self, cfg, **kw):
+        base(self, cfg, **kw)
+        self.llm = get_peft_model(
+            self.llm,
+            LoraConfig(
+                r=4,
+                lora_alpha=8,
+                target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+            ),
+        )
+
+    return init
+
+
+def test_lora_block_keeps_lora_trainable_on_every_layer_and_is_a_noop_at_init(monkeypatch):
+    from nemo.collections.speechlm2.models.script_model import ScriptSTTModel
+
+    monkeypatch.setattr(ScriptSTTModel, "__init__", _peft_parent_init())
+    m = _Model({"xattn": {"every": 2, "heads": 4}, "lora": {"r": 4}})
+    names = [n for n, p in m.named_parameters() if p.requires_grad]
+    assert all(n.startswith(("xattn.", "perception.")) or "lora_" in n for n in names), names
+    for layer in range(4):  # LoRA is trainable in EVERY decoder layer, on all seven linears
+        got = {n.split(".")[-4] for n in names if f"layers.{layer}." in n and "lora_" in n}
+        assert got == {"q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"}, (layer, got)
+    base = [n for n, p in m.llm.named_parameters() if not p.requires_grad]
+    assert base and not any("lora_" in n for n in base)  # the pretrained weights stay frozen
+    # LoRA's B matrix is zero at init and the adapters' o_proj is zero, so the text stream is still the pristine LLM
+    ids = torch.tensor([[5, 6, 7, VS, 20]])
+    ref = _tiny_llm()(input_ids=ids).logits
+    ex = build_text_example([5, 6, 7], [[20]], VS, EOT)
+    xb = collate_text_and_frames([ex], [torch.tensor([0, 0])], pad_id=PAD)
+    got = xattn_logits(m.llm, m.xattn, xb, torch.randn(1, 2, H), embed=m.embed_tokens)[:, :5]
+    torch.testing.assert_close(got, ref, atol=1e-6, rtol=0)
+    # and the loss reaches the LoRA weights (through the adapters once they are non-zero)
+    for p in m.xattn.parameters():
+        p.data.normal_(0, 0.3)
+    loss = F.cross_entropy(
+        xattn_logits(m.llm, m.xattn, xb, torch.randn(1, 2, H), embed=m.embed_tokens)[0, 3:4], torch.tensor([20])
+    )
+    loss.backward()
+    lora_grads = [p.grad for n, p in m.named_parameters() if "lora_B" in n and p.requires_grad]
+    assert lora_grads and all(g is not None for g in lora_grads) and any(g.abs().sum() > 0 for g in lora_grads)
+
+
+def test_lora_block_without_lora_parameters_is_refused(monkeypatch):
+    with pytest.raises(ValueError, match="no LoRA parameters"):
+        _build(monkeypatch, {"xattn": {"every": 2, "heads": 4}, "lora": {"r": 4}})

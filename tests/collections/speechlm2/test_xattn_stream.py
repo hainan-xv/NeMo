@@ -369,8 +369,10 @@ def _reference_decode(llm, ad, instr, frames, cs, max_new):
     return [w for ws in words_per_chunk for w in ws]
 
 
-def test_cached_batched_greedy_decode_equals_recomputing_the_training_forward():
+@pytest.mark.parametrize("left_chunks", [0, 1])  # 1 = a token reads only its OWN chunk's audio (length-independent)
+def test_cached_batched_greedy_decode_equals_recomputing_the_training_forward(left_chunks):
     _, llm, ad = _setup()
+    ad.left_chunks = left_chunks
     # Let <eot> win on its own part of the time; otherwise every chunk would run to the token budget and the
     # ragged "rows finish a chunk at different steps" path would never run.
     w = llm.lm_head.weight.data
