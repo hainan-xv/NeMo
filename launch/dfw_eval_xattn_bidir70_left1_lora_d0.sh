@@ -14,7 +14,7 @@
 #SBATCH --exclude=pool0-00407,pool0-01815
 set -euo pipefail
 
-# Seven-corpus leaderboard eval of the xattn model left1 + LoRA, bidir70, delay 0, latest single ckpt, chunk 14, delay 0.
+# Seven-corpus leaderboard eval of the xattn model left1 + LoRA, bidir70, delay 0, averaged ckpt, chunk 14, delay 0.
 # Decode conditions are the training ones (read from the run's exp_config.yaml): the data.dataset.system_prompt, prompt
 # control on with the chunk size NOT named in the instruction, capitalization + punctuation on.
 # The checkpoint records its own cfg, including model.xattn and its encoder_window [70, 70], so the encoder context is rebuilt as trained.
@@ -27,7 +27,8 @@ export CACHE_DIR="${OUTPUT_PREFIX}/leaderboard_cache"
 export H_DIR="${DFW}/users/heh"
 export PROJECT=SpeechlmScript2
 export EXP_NAME=qwen4b_c14_xattn_bidir70_left1_lora_d0_dfw
-export RUN_AVERAGING=0 USE_LAST=1   # early run: latest single (-last) ckpt, not an average
+export RUN_AVERAGING=1   # average the non-last ckpts kept by the run (cached)
+export FORCE_AVERAGE=0 USE_LAST=0
 export FORCE_AVERAGE=0
 export CHUNK_SIZE=14
 export NUM_DELAY_FRAMES=0   # full-context encoder: never a delay
