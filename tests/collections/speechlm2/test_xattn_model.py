@@ -445,3 +445,42 @@ def test_end_to_end_the_real_training_step_teaches_what_the_real_streaming_decod
         hyp = m.generate(b.audios, b.audio_lens, system_prompt="ab", max_new_tokens=3, chunk_size_override=3)[0]
         exact += hyp == " ".join(map(str, words))
     assert exact >= 30, f"only {exact}/40 held-out utterances transcribed exactly"
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# encoder_full_context
+# ---------------------------------------------------------------------------------------------------------------
+class _Enc(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.att_context_size = [84, 13]
+        self.att_chunk_offset = 0
+        self.att_context_style = "chunked_limited"
+
+
+def _ctx_model(monkeypatch, enc_full):
+    m = _build(monkeypatch, {"xattn": {"every": 2, "heads": 4, "encoder_full_context": enc_full}})
+    m.perception.encoder = _Enc()
+    m.core_cfg.att_context_size = [84, 1]
+    m.core_cfg.encoder_chunk_size = None
+    m.core_cfg.att_context_exact = False
+    return m
+
+
+def test_full_context_flag_widens_the_encoder_on_every_call_path(monkeypatch):
+    m = _ctx_model(monkeypatch, True)
+    assert m._enc_full is True
+    for call in (
+        lambda: m._set_encoder_att_context(14),  # encode_frames / generate / the training-WER restore
+        lambda: m._set_encoder_att_context(14, first_chunk_size=14, full_context=False),  # the training step's call
+    ):
+        m.perception.encoder.att_context_size = [84, 13]
+        call()
+        assert m.perception.encoder.att_context_size == [-1, -1]
+
+
+def test_streaming_is_unchanged_when_the_flag_is_off(monkeypatch):
+    m = _ctx_model(monkeypatch, False)
+    assert m._enc_full is False
+    m._set_encoder_att_context(14)
+    assert m.perception.encoder.att_context_size == [84, 13]  # left=84, right=chunk-1: the streaming window

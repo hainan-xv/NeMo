@@ -90,6 +90,10 @@ class XAttnSTTModel(ScriptSTTModel):
                 f"(got {self.core_cfg.attn_backend!r})"
             )
         self._xattn_replay = None
+        # OFFLINE encoder: every frame attends the whole utterance (bidirectional, no chunking). The text<->audio
+        # interface is unchanged: a token of chunk k still reads only the frames of chunks <= k, so the decode loop and
+        # the training mask are the same; only what each frame has already "heard" differs. Not streamable.
+        self._enc_full = bool(xcfg.get("encoder_full_context", False))
         if self._loss_type != "forced":
             raise ValueError(
                 "XAttnSTTModel trains the chunk-aligned text with a plain next-token loss; use loss_type=forced"
@@ -140,6 +144,18 @@ class XAttnSTTModel(ScriptSTTModel):
             int(xcfg.get("left_chunks", 0)),
             n_train / 1e6,
         )
+
+    # ------------------------------------------------------------------
+    # Encoder context
+    # ------------------------------------------------------------------
+    def _set_encoder_att_context(self, chunk_size, *args, full_context: bool = False, **kwargs) -> None:
+        """Every encoder-context change (training step, encode_frames, the training-WER restore) comes through here, so
+        ``encoder_full_context`` cannot be bypassed by a call site that forgets it."""
+        enc_full = bool(getattr(self, "_enc_full", False))
+        if enc_full and not getattr(self, "_logged_enc_full", False):
+            logging.info("Encoder attention context: FULL (att_context_size=[-1, -1], bidirectional, offline encoder)")
+            self._logged_enc_full = True
+        super()._set_encoder_att_context(chunk_size, *args, full_context=full_context or enc_full, **kwargs)
 
     # ------------------------------------------------------------------
     # Training

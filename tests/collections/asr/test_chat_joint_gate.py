@@ -19,13 +19,14 @@ import torch
 from nemo.collections.asr.modules import RNNTAttJoint
 
 
-def _joint(gate, d=16, chunk=4, vocab=11):
+def _joint(gate, d=16, chunk=4, vocab=11, offset=False):
     torch.manual_seed(0)
     j = RNNTAttJoint(
         jointnet={"encoder_hidden": d, "pred_hidden": d, "joint_hidden": d, "activation": "relu", "dropout": 0.0},
         num_classes=vocab,
         chunk_size=chunk,
         attn_gate=gate,
+        attn_gate_chunk_offset=offset,
     )
     return j.eval()
 
@@ -102,3 +103,16 @@ def test_gate_gradients_reach_bias_and_projections():
     j.cross_attention(f, g, torch.tensor([[4, 2]])).sum().backward()
     assert j.gate_bias.grad is not None and j.gate_bias.grad.abs().sum() > 0
     assert j.Q.weight.grad.abs().sum() > 0
+
+
+@pytest.mark.unit
+def test_chunk_offset_matches_baked_init_at_the_constructed_chunk_and_follows_chunk_size():
+    scores = torch.randn(1, 4, 1, 15)
+    baked = _joint(True, chunk=14)
+    off = _joint(True, chunk=14, offset=True)
+    assert off.gate_bias.abs().max() == 0
+    torch.testing.assert_close(off._attn_weights(scores, 4, 1), baked._attn_weights(scores, 4, 1))
+    off.chunk_size = 1  # multi-chunk training re-points this per batch
+    one = off._attn_weights(torch.zeros(1, 4, 1, 2), 4, 1)
+    torch.testing.assert_close(one[..., 0], torch.full((1, 4, 1), 0.5))  # open at chunk 1 instead of ~1/15
+    assert one[..., -1].abs().max() == 0

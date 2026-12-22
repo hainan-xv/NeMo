@@ -1910,6 +1910,7 @@ class RNNTAttJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMix
         history_chunks: int = 0,
         window_frames: int = 0,
         attn_gate: bool = False,
+        attn_gate_chunk_offset: bool = False,
     ):
         super().__init__()
 
@@ -1922,8 +1923,14 @@ class RNNTAttJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMix
         # materialised (keeps every tensor shape and mask unchanged) but is masked out. b_h is a learned per-head bias
         # initialised to -log(chunk_size) so the gates sum to ~1 at the start, matching the softmax's scale.
         self.attn_gate = bool(attn_gate)
+        # attn_gate_chunk_offset: instead of baking -log(chunk_size) into the learned bias at construction, ADD -log(self.chunk_size) at every call
+        # (self.chunk_size is re-pointed per batch by multi-chunk training) and start the learned bias at 0. Identical to the baked init at the
+        # constructed chunk size; at smaller chunk sizes the gates then start open (1 frame: sigmoid(0)=0.5) instead of ~1/15, so the audio is not
+        # attenuated 14x at chunk 1. Off by default so existing checkpoints keep their meaning.
+        self.attn_gate_chunk_offset = bool(attn_gate_chunk_offset)
         if self.attn_gate:
-            self.gate_bias = nn.Parameter(torch.full((4,), -math.log(max(int(chunk_size), 2))))
+            init = 0.0 if self.attn_gate_chunk_offset else -math.log(max(int(chunk_size), 2))
+            self.gate_bias = nn.Parameter(torch.full((4,), init))
         # Frames the joint may ATTEND to, beyond the chunk it is emitting for.
         # 0 = standard CHAT. See _apply_history_window.
         self.history_chunks = int(history_chunks)
@@ -2180,7 +2187,10 @@ class RNNTAttJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMix
         scores[..., -1] = -19999  # the appended zero frame is not an option in gate mode
         shape = [1] * scores.dim()
         shape[head_axis] = self.gate_bias.numel()
-        return torch.sigmoid(scores / (head_dim**0.5) + self.gate_bias.view(shape).to(scores.dtype))
+        bias = self.gate_bias
+        if self.attn_gate_chunk_offset:
+            bias = bias - math.log(max(int(self.chunk_size), 1))
+        return torch.sigmoid(scores / (head_dim**0.5) + bias.view(shape).to(scores.dtype))
 
     def cross_attention_on_path(self, f, g, sizes, b_idx, t_idx, u_idx, num_heads=4):
         """Cross-attention evaluated ONLY at the given (batch, chunk, label) triples.
