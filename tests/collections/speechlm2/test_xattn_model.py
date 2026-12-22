@@ -1,0 +1,447 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The real ``XAttnSTTModel._training_step_inner`` / ``generate`` on a tiny LLM, with only the encoder, tokenizer and
+trainer stubbed. Everything that turns a packed SCRIPT batch into loss and a transcript is the production code."""
+import copy
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from transformers import Qwen3Config, Qwen3ForCausalLM
+
+from nemo.collections.speechlm2.data.script_dataset import ScriptBatch
+from nemo.collections.speechlm2.models.xattn_stt_model import XAttnSTTModel
+from nemo.collections.speechlm2.parts.script import (
+    ChunkSpec,
+    build_packed_chunk_example,
+    collate_packed_chunk_examples,
+)
+from nemo.collections.speechlm2.parts.xattn_stream import (
+    CrossAttnAdapters,
+    build_text_example,
+    collate_text_and_frames,
+    freeze_except_adapters,
+    pad_frames,
+    xattn_greedy_decode,
+    xattn_logits,
+)
+
+VS, VE, EOT, PAD = 99, 98, 101, 0
+H, NH = 32, 4
+FRAME_RATE = 4  # fake "samples per encoder frame"
+
+
+class _FakePerception(nn.Module):
+    """waveform (B, S) -> (B, S // FRAME_RATE, H) through ONE trainable linear, so gradient reaching it is checkable."""
+
+    def __init__(self):
+        super().__init__()
+        self.preprocessor, self.encoder = nn.Identity(), nn.Identity()
+        self.proj = nn.Linear(1, H)
+
+    def forward(self, input_signal, input_signal_length):
+        B, S = input_signal.shape
+        T = S // FRAME_RATE
+        x = input_signal[:, : T * FRAME_RATE].reshape(B, T, FRAME_RATE).mean(-1, keepdim=True)
+        return self.proj(x), input_signal_length // FRAME_RATE
+
+
+class _Tok:
+    def __init__(self):
+        self.seen = []
+
+    def text_to_ids(self, text):
+        self.seen.append(text)
+        return [(ord(c) % 20) + 3 for c in text]
+
+    def ids_to_text(self, ids):
+        return " ".join(str(i) for i in ids)
+
+
+class _Model(XAttnSTTModel):
+    text_pad_id = PAD  # a property on the real model; fixed here
+
+
+def _tiny_llm():
+    cfg = Qwen3Config(
+        vocab_size=128,
+        hidden_size=H,
+        intermediate_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        max_position_embeddings=256,
+        attn_implementation="eager",
+    )
+    torch.manual_seed(0)
+    return Qwen3ForCausalLM(cfg).eval().float()
+
+
+def _model(zero_init="out"):
+    m = _Model.__new__(_Model)
+    nn.Module.__init__(m)
+    m.llm = _tiny_llm()
+    m.embed_tokens = m.llm.get_input_embeddings()  # the real model moves the table out of self.llm
+    m.perception = _FakePerception()
+    m.xattn = CrossAttnAdapters(m.llm.model.layers, (1, 3), H, NH, zero_init=zero_init)
+    g = torch.Generator().manual_seed(1)
+    for p in m.xattn.parameters():
+        p.data = torch.randn(p.shape, generator=g) * 0.3
+    freeze_except_adapters(m.llm, m.xattn)
+    for p in m.embed_tokens.parameters():
+        p.requires_grad_(False)
+    m.tokenizer = _Tok()
+    m._vision_start_id, m._vision_end_id, m._eot_id = VS, VE, EOT
+    m._trainer = None
+    m._select_vocab_for_chunk = lambda cs: None
+    m._set_encoder_att_context = lambda *a, **k: None
+    m._last_chunk_size = None
+    m.log_dict = lambda *a, **k: None
+    m.encode_frames = lambda audios, lens, cs: [
+        m.perception(audios[i : i + 1, : int(lens[i])], lens[i : i + 1])[0][0] for i in range(audios.shape[0])
+    ]
+    m._chunk_size_repr = 3
+    m._xattn_replay = None
+    m.core_cfg = SimpleNamespace(
+        prompt_control=False,
+        val_num_delay_frames=3,
+        val_capitalization=True,
+        val_punctuation=True,
+        prompt_include_chunk_size=False,
+    )
+    return m
+
+
+def _batch(utts, chunk=3):
+    """utts: list of (instruction, chunk_targets, n_frames). Frames per chunk follow ``chunk``."""
+    packed, audios, lens = [], [], []
+    for instr, targets, n_frames in utts:
+        per = [min(chunk, n_frames - k * chunk) for k in range(len(targets))]
+        assert sum(per) == n_frames, "targets must cover every chunk of the utterance"
+        packed.append(
+            build_packed_chunk_example(
+                instr, [ChunkSpec(audio_len=n, target_ids=list(t)) for n, t in zip(per, targets)], VS, VE, EOT
+            )
+        )
+        audios.append(torch.randn(n_frames * FRAME_RATE, generator=torch.Generator().manual_seed(len(audios) + 3)))
+        lens.append(n_frames * FRAME_RATE)
+    pb = collate_packed_chunk_examples(packed, pad_id=PAD)
+    S = max(lens)
+    wav = torch.zeros(len(utts), S)
+    for i, a in enumerate(audios):
+        wav[i, : a.numel()] = a
+    return ScriptBatch(
+        audios=wav,
+        audio_lens=torch.tensor(lens),
+        input_tokens=pb.input_ids,
+        position_ids=pb.position_ids,
+        order_ids=pb.order_ids,
+        seg_ids=pb.seg_ids,
+        prefix_len=pb.prefix_len,
+        target_tokens=pb.target_ids,
+        is_audio=pb.is_audio,
+        valid=pb.valid,
+        chunk_size=chunk,
+        first_chunk_size=chunk,
+    )
+
+
+UTTS = [([5, 6, 7], [[20, 21], [], [30]], 8), ([9, 8], [[50], [51, 52]], 5)]
+
+
+def test_training_step_loss_equals_the_explicit_text_loss_and_trains_only_adapters_and_encoder():
+    m = _model()
+    b = _batch([([5, 6, 7], [[20, 21], [], [30]], 8), ([9, 8], [[50], [51, 52]], 5)])
+    out = m._training_step_inner(b, 0)
+    # independent reference: build each text sequence by hand, run the core forward one utterance at a time
+    ref_losses, n = [], 0
+    with torch.no_grad():
+        for i, (instr, targets, n_frames) in enumerate(UTTS):
+            ex = build_text_example(instr, targets, VS, EOT)
+            fc = torch.arange(n_frames) // 3
+            audio, _ = m.perception(b.audios[i : i + 1, : n_frames * FRAME_RATE], b.audio_lens[i : i + 1])
+            xb = collate_text_and_frames([ex], [fc], pad_id=PAD)
+            lg = xattn_logits(m.llm, m.xattn, xb, audio, embed=m.embed_tokens)[0]
+            ref_losses.append(F.cross_entropy(lg, ex.labels, ignore_index=-100, reduction="sum"))
+            n += int((ex.labels != -100).sum())
+    torch.testing.assert_close(out["loss"].detach(), sum(ref_losses) / n, atol=1e-5, rtol=1e-5)
+
+    out["loss"].backward()
+    assert all(p.grad is not None and p.grad.abs().max() > 0 for p in m.perception.proj.parameters())
+    assert all(p.grad is not None and p.grad.abs().max() > 0 for p in m.xattn.parameters() if p.dim() > 1)
+    assert all(p.grad is None for p in m.llm.parameters() if all(p is not q for q in m.xattn.parameters()))
+    assert m.embed_tokens.weight.grad is None
+
+
+def test_the_real_encoder_output_really_reaches_the_loss():
+    m = _model()
+    b = _batch(UTTS)
+    base = m._training_step_inner(b, 0)["loss"].item()
+    b2 = copy.copy(b)
+    b2.audios = torch.randn_like(b.audios)
+    assert abs(m._training_step_inner(b2, 0)["loss"].item() - base) > 1e-4
+
+
+def test_generate_matches_the_core_decode_and_detokenises():
+    m = _model()
+    b = _batch(UTTS)
+    with torch.no_grad():
+        got = m.generate(b.audios, b.audio_lens, system_prompt="ab", max_new_tokens=4, chunk_size_override=3)
+        frames = m.encode_frames(b.audios, b.audio_lens, 3)
+        ids = xattn_greedy_decode(
+            m.llm, m.xattn, [m.tokenizer.text_to_ids("ab\n")] * 2, frames, 3, VS, EOT, PAD, 4, embed=m.embed_tokens
+        )
+    assert got == [m.tokenizer.ids_to_text(x) if x else "" for x in ids]
+    assert any(got)
+
+
+def test_generate_refuses_options_it_cannot_honour():
+    m = _model()
+    b = _batch(UTTS)
+    with pytest.raises(ValueError, match="does not support"):
+        m.generate(b.audios, b.audio_lens, history_text="hello")
+    from transformers import GenerationConfig
+
+    with pytest.raises(ValueError, match="greedily"):
+        m.generate(b.audios, b.audio_lens, generation_config=GenerationConfig(do_sample=True))
+
+
+def _grads(m):
+    return {n: p.grad.clone() for n, p in m.xattn.named_parameters() if p.grad is not None}
+
+
+class _CheckpointedThroughHooks(nn.Module):
+    """Recompute the wrapped decoder layer INCLUDING its forward hooks in backward -- how older transformers versions
+    checkpoint a layer (``checkpoint(layer.__call__, ...)``). Which behaviour the installed version has varies, so the
+    hazard is reproduced explicitly instead of left to whatever version runs the test."""
+
+    def __init__(self, inner):
+        super().__init__()
+        self.inner = inner
+        self.attention_type = getattr(inner, "attention_type", "full_attention")
+
+    def forward(self, *args, **kwargs):
+        from torch.utils.checkpoint import checkpoint
+
+        return checkpoint(self.inner, *args, use_reentrant=False, **kwargs)
+
+
+def test_activation_checkpointing_replay_needs_and_gets_the_published_audio():
+    """With checkpointing the layer forward (and the adapter hooks in it) can run AGAIN inside backward(). The training
+    step publishes its audio only around the forward, so backward() must re-publish it -- which is what the real
+    ``backward`` override does through ``_xattn_replay_ctx``."""
+    b = _batch(UTTS)
+    plain = _model()
+    plain.train()
+    plain._training_step_inner(b, 0)["loss"].backward()
+    ref = _grads(plain)
+
+    def wrapped():
+        m = _model()
+        m.llm.model.layers = nn.ModuleList([_CheckpointedThroughHooks(lyr) for lyr in m.llm.model.layers])
+        m.llm.train()
+        return m
+
+    m = wrapped()  # the hazard is real: without the replay context the recomputed hook finds no audio
+    loss = m._training_step_inner(b, 0)["loss"]
+    with pytest.raises(RuntimeError, match="without audio"):
+        loss.backward()
+
+    m = wrapped()
+    loss = m._training_step_inner(b, 0)["loss"]
+    with m._xattn_replay_ctx():
+        loss.backward()
+    assert m._xattn_replay is None  # cleared: a stale batch must never leak into the next step
+    got = _grads(m)
+    assert got.keys() == ref.keys()
+    for k in ref:
+        torch.testing.assert_close(got[k], ref[k], atol=1e-5, rtol=1e-4)
+
+
+def test_huggingface_gradient_checkpointing_gives_the_same_gradients():
+    b = _batch(UTTS)
+    plain = _model()
+    plain.train()
+    plain._training_step_inner(b, 0)["loss"].backward()
+    m = _model()
+    m.llm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    m.llm.train()
+    loss = m._training_step_inner(b, 0)["loss"]
+    with m._xattn_replay_ctx():
+        loss.backward()
+    ref, got = _grads(plain), _grads(m)
+    assert got.keys() == ref.keys()
+    for k in ref:
+        torch.testing.assert_close(got[k], ref[k], atol=1e-5, rtol=1e-4)
+
+
+def test_prompt_control_is_rendered_into_the_decode_instruction_exactly_as_in_training():
+    from nemo.collections.speechlm2.parts.script_prompt import ScriptControls, render_control_prompt
+
+    m = _model()
+    m.core_cfg.prompt_control = True
+    b = _batch(UTTS)
+    m.generate(b.audios, b.audio_lens, system_prompt="Transcribe.", max_new_tokens=1, chunk_size_override=3)
+    expect = render_control_prompt(
+        "Transcribe.", ScriptControls(chunk_size=3, num_delay_frames=3, capitalization=True, punctuation=True), False
+    )
+    assert m.tokenizer.seen == [expect + "\n"] * 2
+    with pytest.raises(ValueError, match="never learned"):
+        m2 = _model()
+        m2.generate(b.audios, b.audio_lens, num_delay_frames=2)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# constructor: the parent __init__ (weights, tokenizer, perception) is stubbed; XAttnSTTModel's own logic is real
+# ---------------------------------------------------------------------------------------------------------------
+def _fake_parent_init(attn_backend="dense", **core):
+    def init(self, cfg, **kw):
+        nn.Module.__init__(self)
+        self.llm = _tiny_llm()
+        self.embed_tokens = self.llm.get_input_embeddings()
+        self.perception = _FakePerception()
+        self.core_cfg = SimpleNamespace(attn_backend=attn_backend)
+        self._loss_type = core.get("loss_type", "forced")
+        self._audio_history_chunks = core.get("audio_history_chunks", 0)
+        self._audio_window_frames = core.get("audio_window_frames", 0)
+        self._read_id = self._write_id = None
+
+    return init
+
+
+def _build(monkeypatch, cfg, **core):
+    from nemo.collections.speechlm2.models.script_model import ScriptSTTModel
+
+    monkeypatch.setattr(ScriptSTTModel, "__init__", _fake_parent_init(**core))
+    return _Model(cfg)
+
+
+def test_constructor_installs_adapters_and_freezes_everything_else(monkeypatch):
+    m = _build(monkeypatch, {"xattn": {"every": 2, "heads": 4, "num_rel": 5}})
+    assert m.xattn.layer_ids == [1, 3]  # after layers 1 and 3 of 4: the last layer is always included
+    assert sum(p.numel() for p in m.xattn.parameters()) > 0
+    trainable = {n for n, p in m.named_parameters() if p.requires_grad}
+    assert trainable and all(n.startswith(("xattn.", "perception.")) for n in trainable), trainable
+    assert not m.embed_tokens.weight.requires_grad and not any(p.requires_grad for p in m.llm.parameters())
+    assert all(a.rel_bias.shape == (4, 6) for a in m.xattn.adapters.values())
+    # and it is a no-op at init: the text stream is the pretrained LLM
+    ids = torch.tensor([[5, 6, 7, VS, 20]])
+    ref = _tiny_llm()(input_ids=ids).logits  # same seed -> the pristine weights, no adapters
+    ex = build_text_example([5, 6, 7], [[20]], VS, EOT)
+    xb = collate_text_and_frames([ex], [torch.tensor([0, 0])], pad_id=PAD)
+    got = xattn_logits(m.llm, m.xattn, xb, torch.randn(1, 2, H), embed=m.embed_tokens)[:, :5]
+    torch.testing.assert_close(got, ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "cfg,core,msg",
+    [
+        ({}, {}, "requires a `model.xattn` block"),
+        ({"xattn": {}, "twod_layout": True}, {}, "does not support twod_layout"),
+        ({"xattn": {}, "dual_vocab": True}, {}, "does not support dual_vocab"),
+        ({"xattn": {}, "audio_bypass_local": True}, {}, "does not support audio_bypass_local"),
+        ({"xattn": {"layers": [9]}}, {}, "must be within"),
+        ({"xattn": {"heads": 5}}, {}, "not divisible"),
+        ({"xattn": {}}, {"attn_backend": "flex"}, "attn_backend=dense"),
+        ({"xattn": {}}, {"audio_history_chunks": 2}, "audio_history_chunks=0"),
+        ({"xattn": {}}, {"loss_type": "banded"}, "loss_type=forced"),
+    ],
+)
+def test_constructor_refuses_configurations_it_cannot_honour(monkeypatch, cfg, core, msg):
+    with pytest.raises(ValueError, match=msg):
+        _build(monkeypatch, cfg, **core)
+
+
+def test_xattn_lr_mult_puts_only_the_adapters_in_the_faster_group():
+    from omegaconf import OmegaConf
+
+    from nemo.collections.speechlm2.parts.optim_setup import configure_optimizers
+
+    m = _model()
+    m.cfg = OmegaConf.create({"optimizer": {"_target_": "torch.optim.AdamW", "lr": 1e-4}, "xattn_lr_mult": 10})
+    opt = configure_optimizers(m)["optimizer"]
+    lrs = [g["lr"] for g in opt.param_groups]
+    assert lrs == [pytest.approx(1e-4), pytest.approx(1e-3)]
+    names = {id(p): n for n, p in m.named_parameters()}
+    assert all(names[id(p)].startswith("xattn.") for p in opt.param_groups[1]["params"])
+    assert not any(names[id(p)].startswith("xattn.") for p in opt.param_groups[0]["params"])
+    assert any(names[id(p)].startswith("perception.") for p in opt.param_groups[0]["params"])
+    m.cfg.lora_lr_mult = 4  # two LR groups at once would silently drop one of them
+    with pytest.raises(ValueError, match="only one"):
+        configure_optimizers(m)
+
+
+class _EmbPerception(nn.Module):
+    """The toy 'audio' is a constant waveform value per chunk (the word id); a trainable table maps it to a frame."""
+
+    def __init__(self):
+        super().__init__()
+        self.preprocessor, self.encoder = nn.Identity(), nn.Identity()
+        self.emb = nn.Embedding(40, H)
+
+    def forward(self, input_signal, input_signal_length):
+        B, S = input_signal.shape
+        T = S // FRAME_RATE
+        x = input_signal[:, : T * FRAME_RATE].reshape(B, T, FRAME_RATE).mean(-1).round().long().clamp(0, 39)
+        return self.emb(x), input_signal_length // FRAME_RATE
+
+
+def _word_utt(rng, n_chunks=3):
+    words = [rng.randint(10, 25) for _ in range(n_chunks)]
+    b = _batch([([5, 6, 7], [[w] for w in words], n_chunks * 3)])
+    wav = torch.cat([torch.full((3 * FRAME_RATE,), float(w)) for w in words])[None]
+    b.audios, b.audio_lens = wav, torch.tensor([wav.shape[1]])
+    return b, words
+
+
+def test_end_to_end_the_real_training_step_teaches_what_the_real_streaming_decode_reads():
+    """Train through ``_training_step_inner`` (chunk-aligned text, adapters, trainable 'encoder'), then transcribe
+    held-out utterances with ``generate`` (cached, chunk-synchronous). The two paths share no code beyond the model, so
+    this fails if training and streaming decode ever disagree about what a chunk may read."""
+    import random
+
+    m = _model()
+    m.perception = _EmbPerception()
+    m.llm.lm_head.weight.data *= 10  # a random frozen head has tiny logits; a trained one does not
+    for a in m.xattn.adapters.values():  # the real init: zero output projection, small random q/k/v
+        for n, p in a.named_parameters():
+            if n == "o_proj.weight":
+                nn.init.zeros_(p)
+            elif p.dim() > 1:
+                nn.init.normal_(p, std=0.1)
+            else:
+                nn.init.zeros_(p)
+    m.encode_frames = lambda au, le, cs: [
+        m.perception(au[i : i + 1, : int(le[i])], le[i : i + 1])[0][0] for i in range(au.shape[0])
+    ]
+    opt = torch.optim.AdamW([p for p in m.parameters() if p.requires_grad], lr=1e-2, weight_decay=0.0)
+    rng = random.Random(0)
+    losses = []
+    for _ in range(600):
+        b, _w = _word_utt(rng)
+        loss = m._training_step_inner(b, 0)["loss"]
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        losses.append(loss.item())
+    assert sum(losses[-20:]) / 20 < 0.5 * sum(losses[:20]) / 20
+    exact = 0
+    for _ in range(40):
+        b, words = _word_utt(rng)
+        hyp = m.generate(b.audios, b.audio_lens, system_prompt="ab", max_new_tokens=3, chunk_size_override=3)[0]
+        exact += hyp == " ".join(map(str, words))
+    assert exact >= 30, f"only {exact}/40 held-out utterances transcribed exactly"

@@ -58,8 +58,15 @@ def configure_optimizers(model: LightningModule):
         keep_patterns=model.cfg.get("prevent_freeze_params", []),
     )
     lora_mult = float(model.cfg.get("lora_lr_mult", 1.0) or 1.0)
+    xattn_mult = float(model.cfg.get("xattn_lr_mult", 1.0) or 1.0)
+    if lora_mult != 1.0 and xattn_mult != 1.0:
+        raise ValueError("set only one of lora_lr_mult and xattn_lr_mult (each splits off one LR group)")
     if lora_mult != 1.0:
         parameters = _with_lora_lr_group(model, parameters, lora_mult)
+    elif xattn_mult != 1.0:
+        parameters = _with_lr_group(
+            model, parameters, xattn_mult, "xattn.", "cross-attention adapter", "xattn_lr_mult"
+        )
     optimizer = safe_instantiate(model.cfg.optimizer, parameters, _convert_='all')
     patch_flashoptim_uneven_shard_support(optimizer)
     ans = {"optimizer": optimizer}
@@ -75,21 +82,27 @@ def _with_lora_lr_group(model: LightningModule, parameters, mult: float):
     LoRA parameters are the ones whose name contains ``lora``. The LR schedulers scale each group from its own
     starting LR, so warmup and decay keep the same shape for both groups.
     """
+    return _with_lr_group(model, parameters, mult, "lora", "LoRA", "lora_lr_mult")
+
+
+def _with_lr_group(model: LightningModule, parameters, mult: float, needle: str, label: str, knob: str):
+    """Split ``parameters`` into (everything else, those whose name contains ``needle`` at ``mult`` x the base LR)."""
     names = {id(p): n for n, p in model.named_parameters()}
-    lora, other = [], []
+    chosen, other = [], []
     for p in parameters:
-        (lora if "lora" in names.get(id(p), "") else other).append(p)
-    if not lora:
-        raise ValueError("lora_lr_mult is set but no trainable parameter has 'lora' in its name")
+        (chosen if needle in names.get(id(p), "") else other).append(p)
+    if not chosen:
+        raise ValueError(f"{knob} is set but no trainable parameter has '{needle}' in its name")
     base_lr = float(model.cfg.optimizer.lr)
     logging.info(
-        "optimizer: %d LoRA tensors at %.2gx the base LR (%.3g); %d other tensors at the base LR",
-        len(lora),
+        "optimizer: %d %s tensors at %.2gx the base LR (%.3g); %d other tensors at the base LR",
+        len(chosen),
+        label,
         mult,
         base_lr * mult,
         len(other),
     )
-    return [{"params": other}, {"params": lora, "lr": base_lr * mult}]
+    return [{"params": other}, {"params": chosen, "lr": base_lr * mult}]
 
 
 def configure_optimizers_exclude_norm_from_wd(model: LightningModule):

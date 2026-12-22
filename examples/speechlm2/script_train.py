@@ -33,6 +33,7 @@ from nemo.collections.speechlm2.data.script_dataset import DualVocabScriptSTTDat
 from nemo.collections.speechlm2.models.joint_chat_script_model import JointChatScriptModel
 from nemo.collections.speechlm2.models.joint_ctc_script_model import JointCTCScriptModel
 from nemo.collections.speechlm2.models.twostream_model import TwoStreamSTTModel
+from nemo.collections.speechlm2.models.xattn_stt_model import XAttnSTTModel
 from nemo.collections.speechlm2.parts.dual_vocab import split_dataset_cfg
 from nemo.core.config import hydra_runner
 from nemo.utils import logging
@@ -346,6 +347,9 @@ def train(cfg):
         # alignments are involved.
         elif cfg.model.get("ctc", None) is not None:
             _cls = JointCTCScriptModel
+        # TWO-STREAM by cross-attention: a frozen text LLM plus gated cross-attention onto the audio encoder.
+        elif cfg.model.get("xattn", None) is not None:
+            _cls = XAttnSTTModel
         elif bool(cfg.model.get("two_stream", False)):
             _cls = TwoStreamSTTModel
         else:

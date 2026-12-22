@@ -1,0 +1,275 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Two-stream streaming ASR: a frozen text LLM plus gated cross-attention onto a trained audio encoder.
+
+A thin subclass of :class:`ScriptSTTModel`: the dataset, the encoder + ``perception`` projection, validation, checkpoints
+and the optimizer plumbing are reused unchanged. What differs is that the LLM never sees audio. The model reads the SCRIPT
+packed batch only to recover (a) each utterance's text with its chunk boundaries and (b) which encoder frame belongs
+to which chunk, then trains one causal text pass whose cross-attention adapters read the chunk-visible frames.
+See :mod:`nemo.collections.speechlm2.parts.xattn_stream` for the design and the streaming guarantee.
+
+Enable with a ``model.xattn`` block::
+
+    model:
+      xattn: {layers: null, every: 4, heads: 16, num_rel: 8, zero_init: out, left_chunks: 0, lr_mult: 1.0}
+"""
+from contextlib import contextmanager
+from typing import List, Optional, Tuple, Union
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor
+from transformers import GenerationConfig
+
+from nemo.collections.speechlm2.data.script_dataset import ScriptBatch, ScriptSTTDataset
+from nemo.collections.speechlm2.data.streaming_stt_dataset import IGNORE_INDEX
+from nemo.collections.speechlm2.models.script_model import ScriptSTTModel
+from nemo.collections.speechlm2.parts.optim_setup import is_frozen
+from nemo.collections.speechlm2.parts.script_prompt import ScriptControls, render_control_prompt
+from nemo.collections.speechlm2.parts.xattn_stream import (
+    CrossAttnAdapters,
+    collate_text_and_frames,
+    extract_text_examples,
+    freeze_except_adapters,
+    pad_frames,
+    xattn_greedy_decode,
+    xattn_logits,
+)
+from nemo.utils import logging
+
+_UNSUPPORTED_CFG = {
+    "twod_layout": False,
+    "compress_audio": False,
+    "bidirectional_audio": False,
+    "modality_text_blind": False,
+    "audio_bypass_local": False,
+    "audio_whole_sequence": False,
+    "dual_vocab": False,
+    "full_context": False,
+}
+
+
+class XAttnSTTModel(ScriptSTTModel):
+    """Frozen text LLM + gated cross-attention adapters over the streaming audio encoder."""
+
+    def __init__(
+        self,
+        cfg: dict,
+        forced_aligner=None,
+        data_cfg=None,
+        val_data_cfg=None,
+        dataset_cls=ScriptSTTDataset,
+    ) -> None:
+        super().__init__(
+            cfg,
+            forced_aligner=forced_aligner,
+            data_cfg=data_cfg,
+            val_data_cfg=val_data_cfg,
+            dataset_cls=dataset_cls,
+        )
+        xcfg = cfg.get("xattn", None) if hasattr(cfg, "get") else None
+        if xcfg is None:
+            raise ValueError("XAttnSTTModel requires a `model.xattn` block (layers/every, heads, num_rel, ...).")
+        for key, expected in _UNSUPPORTED_CFG.items():
+            if bool(cfg.get(key, expected)) != expected:
+                raise ValueError(f"XAttnSTTModel does not support {key}={cfg.get(key)!r}")
+        if str(self.core_cfg.attn_backend or "dense").lower() != "dense":
+            raise ValueError(
+                "XAttnSTTModel runs the LLM as an ordinary causal text model; set attn_backend=dense "
+                f"(got {self.core_cfg.attn_backend!r})"
+            )
+        self._xattn_replay = None
+        if self._loss_type != "forced":
+            raise ValueError(
+                "XAttnSTTModel trains the chunk-aligned text with a plain next-token loss; use loss_type=forced"
+            )
+        if self._audio_history_chunks or self._audio_window_frames:
+            raise ValueError(
+                "XAttnSTTModel needs audio_history_chunks=0 and audio_window_frames=0 (a branch is one chunk)"
+            )
+        if self._read_id is not None or self._write_id is not None:
+            raise ValueError("XAttnSTTModel does not support read/write gate tokens")
+
+        n_layers = len(self._llm_core_layers())
+        layers = xcfg.get("layers", None)
+        if layers is None:
+            every = int(xcfg.get("every", 4))
+            layers = list(
+                range(every - 1, n_layers, every)
+            )  # after layers every-1, 2*every-1, ...: the last is included
+        layers = [int(i) for i in layers]
+        if not layers or min(layers) < 0 or max(layers) >= n_layers:
+            raise ValueError(f"xattn layers {layers} must be within 0..{n_layers - 1}")
+        hidden = int(self.llm.config.hidden_size)
+        heads = int(xcfg.get("heads", 16))
+        if hidden % heads:
+            raise ValueError(f"hidden size {hidden} is not divisible by xattn heads {heads}")
+        self.xattn = CrossAttnAdapters(
+            self._llm_core_layers(),
+            layers,
+            audio_dim=hidden,  # perception projects the encoder output to the LLM width
+            num_heads=heads,
+            left_chunks=int(xcfg.get("left_chunks", 0)),
+            zero_init=str(xcfg.get("zero_init", "out")),
+            num_rel=int(xcfg.get("num_rel", 8)),
+        )
+        n_train = freeze_except_adapters(self.llm, self.xattn)
+        # the embedding table is moved out of self.llm (see StreamingSTTModel._embed_tokens), so freeze it here too:
+        # the text stream must stay exactly the pretrained LLM
+        for p_ in self.embed_tokens.parameters():
+            p_.requires_grad_(False)
+        logging.info(
+            "XAttn: adapters after LLM layers %s (%d), heads=%d, zero_init=%s, num_rel=%d, left_chunks=%d; "
+            "LLM frozen, %.1fM adapter params",
+            layers,
+            len(layers),
+            heads,
+            xcfg.get("zero_init", "out"),
+            int(xcfg.get("num_rel", 8)),
+            int(xcfg.get("left_chunks", 0)),
+            n_train / 1e6,
+        )
+
+    # ------------------------------------------------------------------
+    # Training
+    # ------------------------------------------------------------------
+    def _xattn_inputs(self, batch: ScriptBatch):
+        """Text + chunk ids + encoder frames for one packed batch: ``(XAttnBatch, audio)``."""
+        examples, frame_chunks = extract_text_examples(
+            batch.input_tokens.cpu(),
+            batch.seg_ids.cpu(),
+            batch.is_audio.cpu(),
+            batch.prefix_len.cpu(),
+            self._vision_end_id,
+            self._vision_start_id,  # <c> reuses the (frozen-vocab) vision-start token as the chunk marker
+            self._eot_id,
+        )
+        frames, _ = self.perception(input_signal=batch.audios, input_signal_length=batch.audio_lens)  # (B, T_enc, H)
+        need = max(int(f.numel()) for f in frame_chunks)
+        if frames.shape[1] < need:  # the last chunk's ceiling past the real audio: a zero frame, as the decoder pads
+            frames = F.pad(frames, (0, 0, 0, need - frames.shape[1]))
+        xb = collate_text_and_frames(examples, frame_chunks, pad_id=self.text_pad_id, device=frames.device)
+        return xb, frames[:, : xb.frame_chunk.shape[1]]
+
+    def _training_step_inner(self, batch: ScriptBatch, batch_idx: int):
+        for m in (self.perception.preprocessor, self.perception.encoder, self.llm):
+            if is_frozen(m):
+                m.eval()
+        self._select_vocab_for_chunk(batch.chunk_size)
+        self._set_encoder_att_context(
+            batch.chunk_size, first_chunk_size=getattr(batch, "first_chunk_size", None), full_context=False
+        )
+        self._last_chunk_size = batch.chunk_size
+
+        xb, audio = self._xattn_inputs(batch)
+        # With activation checkpointing the layer forward (hooks included) is REPLAYED inside backward(), after the
+        # context below has exited; keep what the adapters need so backward() can re-publish it.
+        self._xattn_replay = (audio, xb.frame_chunk, xb.chunk_ids, xb.frame_valid)
+        logits = xattn_logits(self.llm, self.xattn, xb, audio, embed=self._embed_tokens)
+        # position p predicts labels[p] (labels are aligned to the INPUT position)
+        num_targets = (xb.labels != IGNORE_INDEX).long().sum()
+        if num_targets == 0:
+            logging.warning("Batch %d has no supervised targets — skipping (zero loss).", batch_idx)
+            return {"loss": torch.zeros((), device=logits.device, requires_grad=True)}
+        loss = F.cross_entropy(logits.flatten(0, 1).float(), xb.labels.flatten(0, 1), ignore_index=IGNORE_INDEX)
+        metrics = {
+            "train_loss": loss,
+            "learning_rate": torch.as_tensor(
+                self.trainer.optimizers[0].param_groups[0]["lr"] if self._trainer is not None else 0.0
+            ),
+        }
+        # the adapter gates/biases are the earliest sign of whether the audio is being used at all
+        for key, adapter in self.xattn.adapters.items():
+            if adapter.gate is not None:
+                metrics[f"xattn_gate_{key}"] = adapter.gate.detach().float().abs().mean()
+            metrics[f"xattn_oproj_rms_{key}"] = adapter.o_proj.weight.detach().float().pow(2).mean().sqrt()
+        self.log_dict(metrics, on_step=True)
+        return {"loss": loss}
+
+    @contextmanager
+    def _xattn_replay_ctx(self):
+        """Publish the last training forward's audio to the adapters, for the replayed forward inside backward()."""
+        if self._xattn_replay is None:
+            yield
+            return
+        try:
+            with self.xattn.audio(*self._xattn_replay):
+                yield
+        finally:
+            self._xattn_replay = None
+
+    def backward(self, *args, **kwargs):
+        with self._xattn_replay_ctx():
+            return super().backward(*args, **kwargs)
+
+    # ------------------------------------------------------------------
+    # Inference
+    # ------------------------------------------------------------------
+    @torch.no_grad()
+    def generate(
+        self,
+        audios: Tensor,
+        audio_lens: Tensor,
+        system_prompt: Union[str, List[str]] = "Transcribe the audio into text.",
+        max_new_tokens: int = 64,
+        generation_config: Optional[GenerationConfig] = None,
+        chunk_size_override: Optional[int] = None,
+        num_delay_frames: Optional[int] = None,
+        capitalization: Optional[bool] = None,
+        punctuation: Optional[bool] = None,
+        **unsupported,
+    ) -> List[str]:
+        """Chunk-synchronous greedy streaming decode. Returns ``B`` transcripts."""
+        if unsupported:
+            raise ValueError(
+                f"XAttnSTTModel.generate does not support {sorted(unsupported)}; refusing to silently ignore them"
+            )
+        if generation_config is not None and getattr(generation_config, "do_sample", False):
+            raise ValueError("XAttnSTTModel decodes greedily; do_sample=True is not supported")
+        cs = self._resolve_inference_chunk_size(chunk_size_override)
+        if cs <= 0:
+            raise ValueError(f"generate requires a positive chunk size, got {cs}")
+        B = audios.shape[0]
+        prompts = [system_prompt] * B if isinstance(system_prompt, str) else list(system_prompt)
+        asked = {"num_delay_frames": num_delay_frames, "capitalization": capitalization, "punctuation": punctuation}
+        asked = {k: v for k, v in asked.items() if v is not None}
+        if self.core_cfg.prompt_control:
+            # the SAME renderer the dataset used in training
+            controls = ScriptControls(
+                chunk_size=cs,
+                num_delay_frames=int(asked.get("num_delay_frames", self.core_cfg.val_num_delay_frames)),
+                capitalization=bool(asked.get("capitalization", self.core_cfg.val_capitalization)),
+                punctuation=bool(asked.get("punctuation", self.core_cfg.val_punctuation)),
+            )
+            inc = bool(getattr(self.core_cfg, "prompt_include_chunk_size", True))
+            prompts = [render_control_prompt(p, controls, include_chunk_size=inc) for p in prompts]
+        elif asked:
+            raise ValueError(
+                f"generate() got {sorted(asked)} but prompt_control=False, so the model never learned them"
+            )
+        instr = [self.tokenizer.text_to_ids(p + "\n") for p in prompts]  # same separator the dataset uses
+        frames = self.encode_frames(audios, audio_lens, cs)
+        emitted = xattn_greedy_decode(
+            self.llm,
+            self.xattn,
+            instr,
+            frames,
+            cs,
+            marker_id=self._vision_start_id,
+            eot_id=self._eot_id,
+            pad_id=self.text_pad_id,
+            max_new_tokens=max_new_tokens,
+            embed=self._embed_tokens,
+        )
+        return [self.tokenizer.ids_to_text(ids) if ids else "" for ids in emitted]

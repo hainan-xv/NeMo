@@ -22,6 +22,7 @@ from .salm_automodel import SALMAutomodel
 from .script_model import ScriptSTTModel
 from .streaming_stt_model import StreamingState, StreamingSTTModel
 from .streaming_stt_model_automodel import StreamingSTTModelAutomodel
+from .xattn_stt_model import XAttnSTTModel
 
 __all__ = [
     'DuplexS2SModel',
@@ -36,4 +37,5 @@ __all__ = [
     'StreamingState',
     'StreamingSTTModel',
     'StreamingSTTModelAutomodel',
+    'XAttnSTTModel',
 ]
