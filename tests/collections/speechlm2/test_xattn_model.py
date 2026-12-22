@@ -484,3 +484,63 @@ def test_streaming_is_unchanged_when_the_flag_is_off(monkeypatch):
     assert m._enc_full is False
     m._set_encoder_att_context(14)
     assert m.perception.encoder.att_context_size == [84, 13]  # left=84, right=chunk-1: the streaming window
+
+
+def _real_encoder(style="chunked_limited", ctx=(84, 13)):
+    from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
+
+    torch.manual_seed(0)
+    return ConformerEncoder(
+        feat_in=16,
+        n_layers=1,
+        d_model=32,
+        feat_out=-1,
+        subsampling_factor=1,
+        subsampling="striding",
+        n_heads=4,
+        ff_expansion_factor=2,
+        conv_kernel_size=5,
+        self_attention_model="rel_pos",
+        att_context_size=list(ctx),
+        att_context_style=style,
+        dropout=0.0,
+        dropout_pre_encoder=0.0,
+        dropout_emb=0.0,
+        dropout_att=0.0,
+    ).eval()
+
+
+def _enc_out(enc, x):
+    with torch.no_grad():
+        return enc(audio_signal=x, length=torch.tensor([x.shape[-1]]))[0]
+
+
+def test_encoder_window_is_a_bounded_sliding_window_independent_of_utterance_length(monkeypatch):
+    m = _build(monkeypatch, {"xattn": {"every": 2, "heads": 4, "encoder_window": [5, 5]}})
+    m.perception.encoder = _real_encoder()  # the REAL streaming-style encoder, then switched by the model
+    m.core_cfg.att_context_size, m.core_cfg.encoder_chunk_size, m.core_cfg.att_context_exact = [84, 1], None, False
+    T = 60
+    x = torch.randn(1, 16, T, generator=torch.Generator().manual_seed(2))
+    streaming = _enc_out(m.perception.encoder, x)  # chunked_limited [84, 13]
+    m._set_encoder_att_context(14)
+    enc = m.perception.encoder
+    assert enc.att_context_style == "regular" and enc.att_context_size == [5, 5]
+    out = _enc_out(enc, x)
+    assert (out - streaming).abs().max() > 1e-4  # the switch really changes the computation
+    # a perturbation at frame 30 reaches only |t - 30| <= 7 (attention +-5, plus the conv kernel's +-2)
+    x2 = x.clone()
+    x2[:, :, 30] += 5.0
+    moved = ((_enc_out(enc, x2) - out).abs().amax(dim=(0, 1)) > 1e-6).nonzero().flatten().tolist()
+    assert moved == list(range(23, 38)), moved
+    # length independence: appending audio leaves every frame whose window it does not touch EXACTLY unchanged
+    longer = _enc_out(enc, torch.cat([x, torch.randn(1, 16, 40)], -1))
+    assert (longer[:, :, :45] - out[:, :, :45]).abs().max() == 0.0
+
+
+def test_encoder_window_and_full_context_are_mutually_exclusive_and_validated(monkeypatch):
+    with pytest.raises(ValueError, match="only one"):
+        _build(
+            monkeypatch, {"xattn": {"every": 2, "heads": 4, "encoder_window": [5, 5], "encoder_full_context": True}}
+        )
+    with pytest.raises(ValueError, match="non-negative"):
+        _build(monkeypatch, {"xattn": {"every": 2, "heads": 4, "encoder_window": [-1, -1]}})

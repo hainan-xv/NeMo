@@ -94,6 +94,17 @@ class XAttnSTTModel(ScriptSTTModel):
         # interface is unchanged: a token of chunk k still reads only the frames of chunks <= k, so the decode loop and
         # the training mask are the same; only what each frame has already "heard" differs. Not streamable.
         self._enc_full = bool(xcfg.get("encoder_full_context", False))
+        # BOUNDED bidirectional alternative to the unlimited window: every frame attends +-W frames, whatever the
+        # utterance length. ``[L, R]`` is a symmetric/asymmetric sliding window (style switched to "regular").
+        win = xcfg.get("encoder_window", None)
+        self._enc_window = None if win is None else [int(win[0]), int(win[1])]
+        if self._enc_window is not None:
+            if self._enc_full:
+                raise ValueError("set only one of xattn.encoder_full_context and xattn.encoder_window")
+            if min(self._enc_window) < 0:
+                raise ValueError(
+                    f"xattn.encoder_window must be non-negative (use encoder_full_context for unlimited): {win}"
+                )
         if self._loss_type != "forced":
             raise ValueError(
                 "XAttnSTTModel trains the chunk-aligned text with a plain next-token loss; use loss_type=forced"
@@ -151,6 +162,21 @@ class XAttnSTTModel(ScriptSTTModel):
     def _set_encoder_att_context(self, chunk_size, *args, full_context: bool = False, **kwargs) -> None:
         """Every encoder-context change (training step, encode_frames, the training-WER restore) comes through here, so
         ``encoder_full_context`` cannot be bypassed by a call site that forgets it."""
+        window = getattr(self, "_enc_window", None)
+        if window is not None:
+            # The streaming encoder is "chunked_limited", where [L, R] would mean BLOCKS of R+1 frames that look ahead
+            # only to the block end. A sliding window needs the "regular" style, which the mask reads at every forward.
+            enc = self.perception.encoder
+            enc.att_context_style = "regular"
+            enc.att_chunk_offset = 0
+            enc.att_context_size = list(window)
+            if not getattr(self, "_logged_enc_window", False):
+                logging.info(
+                    "Encoder attention context: sliding window %s (style=regular, bidirectional, length-independent)",
+                    window,
+                )
+                self._logged_enc_window = True
+            return
         enc_full = bool(getattr(self, "_enc_full", False))
         if enc_full and not getattr(self, "_logged_enc_full", False):
             logging.info("Encoder attention context: FULL (att_context_size=[-1, -1], bidirectional, offline encoder)")
