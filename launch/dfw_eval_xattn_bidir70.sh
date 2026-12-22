@@ -27,11 +27,9 @@ export CACHE_DIR="${OUTPUT_PREFIX}/leaderboard_cache"
 export H_DIR="${DFW}/users/heh"
 export PROJECT=SpeechlmScript2
 export EXP_NAME=qwen4b_c14_xattn_bidir70_dfw
-export CKPT="${CKPT:-${OUTPUT_PREFIX}/results/${PROJECT}/${EXP_NAME}/${EXP_NAME}/checkpoints/step=4000-val_wer=0.0863.ckpt}"
-export RUN_AVERAGING=0
+export RUN_AVERAGING=1   # average the non-last ckpts kept by the run (cached); decode label drops "_single"
 export FORCE_AVERAGE=0
 export USE_LAST=0
-unset STEP
 export CHUNK_SIZE=14
 export NUM_DELAY_FRAMES=3
 export MAX_NEW_TOKENS=64
