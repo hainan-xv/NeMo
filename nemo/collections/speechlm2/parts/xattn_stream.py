@@ -37,7 +37,7 @@ decoding chunk by chunk with a KV cache compute the same thing (tested in ``test
 import math
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -73,6 +73,73 @@ def build_text_example(
         labels += body[:] + [IGNORE]
         # the line above gave labels for marker + body (len(body)+1 entries): body then IGNORE for the eot input
     return TextExample(torch.tensor(ids), torch.tensor(chunks), torch.tensor(labels))
+
+
+def example_chunk_targets(ex: TextExample, marker_id: int, eot_id: int) -> Tuple[List[int], List[List[int]]]:
+    """Inverse of :func:`build_text_example`: ``(instruction_ids, per-chunk word tokens)`` (silent chunks are ``[]``)."""
+    ids, ch = ex.input_ids.tolist(), ex.chunk_ids.tolist()
+    instruction = [t for t, c in zip(ids, ch) if c < 0]
+    n_chunks = (max(ch) + 1) if ch else 0
+    targets: List[List[int]] = [[] for _ in range(n_chunks)]
+    for t, c in zip(ids, ch):
+        if c >= 0:
+            targets[c].append(t)
+    for k, seq in enumerate(targets):  # drop the injected <c> in front and the closing <eot>
+        if not seq or seq[0] != marker_id or seq[-1] != eot_id:
+            raise ValueError(f"chunk {k} is not `<c> ... <eot>`: {seq}")
+        targets[k] = seq[1:-1]
+    return instruction, targets
+
+
+def perturb_chunk_targets(
+    chunk_targets: Sequence[Sequence[int]],
+    is_word_start: Callable[[int], bool],
+    p_late: float,
+    p_early: float,
+    generator: Optional[torch.Generator] = None,
+) -> List[List[int]]:
+    """A nearby alignment: at each chunk boundary, with prob ``p_late`` the last word of the chunk moves into the next
+    chunk, else with prob ``p_early`` the first word of the next chunk moves into this one.
+
+    Whole words only (tokens are grouped at ``is_word_start``) and each word moves at most one chunk, so the word order
+    and the number of chunks never change and the result is another valid alignment. ``p_late > p_early`` follows the
+    aligner's measured tendency to commit a word a chunk too early. An utterance whose original partition already splits
+    a word across chunks is returned unchanged.
+    """
+    n = len(chunk_targets)
+    orig = [list(c) for c in chunk_targets]
+    words: List[List] = []  # [tokens, original chunk]
+    for c, toks in enumerate(orig):
+        for t in toks:
+            if is_word_start(t) or not words:
+                words.append([[t], c])
+            elif words[-1][1] != c:
+                return orig  # a word split across chunks: leave the path alone
+            else:
+                words[-1][0].append(t)
+    by_chunk: List[List[int]] = [[] for _ in range(n)]
+    for wi, (_, c) in enumerate(words):
+        by_chunk[c].append(wi)
+    new = [c for _, c in words]
+    moved = set()
+    draws = torch.rand(max(n - 1, 0), generator=generator).tolist()
+    for j, r in enumerate(draws):
+        if r < p_late:
+            cand, target = (by_chunk[j][-1] if by_chunk[j] else None), j + 1
+        elif r < p_late + p_early:
+            cand, target = (by_chunk[j + 1][0] if by_chunk[j + 1] else None), j
+        else:
+            continue
+        if cand is None or cand in moved:
+            continue
+        new[cand] = target
+        moved.add(cand)
+    if any(a > b for a, b in zip(new, new[1:])):
+        return orig  # cannot happen with the rules above; refuse to emit a non-monotone alignment
+    out: List[List[int]] = [[] for _ in range(n)]
+    for (toks, _), c in zip(words, new):
+        out[c] += toks
+    return out
 
 
 # ----------------------------------------------------------------------------------------------------------------

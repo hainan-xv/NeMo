@@ -391,3 +391,55 @@ def test_cached_batched_greedy_decode_equals_recomputing_the_training_forward(le
     budgets = [((n + cs - 1) // cs) * max_new for _, n in utts]
     assert sum(map(len, got)) > 0, "nothing emitted: the comparison would be vacuous"
     assert any(len(o) < b for o, b in zip(got, budgets)), "every chunk hit the token budget: <eot> path untested"
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# band-loss candidate alignments
+# ---------------------------------------------------------------------------------------------------------------
+def _ws(t):  # toy tokenizer: even ids start a word, odd ids continue it
+    return t % 2 == 0
+
+
+def test_example_chunk_targets_inverts_build_text_example():
+    from nemo.collections.speechlm2.parts.xattn_stream import example_chunk_targets
+
+    ex = build_text_example([5, 6, 7], [[20, 21], [], [30]], MARK, EOT)
+    assert example_chunk_targets(ex, MARK, EOT) == ([5, 6, 7], [[20, 21], [], [30]])
+
+
+def test_perturbed_alignment_is_another_valid_alignment_of_the_same_words():
+    from nemo.collections.speechlm2.parts.xattn_stream import perturb_chunk_targets
+
+    targets = [[20, 21, 22], [24], [], [26, 28, 30], [32]]
+    flat = [t for c in targets for t in c]
+    g = torch.Generator().manual_seed(0)
+    seen_different = False
+    for _ in range(200):
+        new = perturb_chunk_targets(targets, _ws, 0.4, 0.3, g)
+        assert len(new) == len(targets) and [t for c in new for t in c] == flat  # same words, same order, same chunks
+        # each word moves at most one chunk: map word start tokens to their chunk
+        pos = lambda tg: {t: k for k, c in enumerate(tg) for t in c if _ws(t)}
+        a, b = pos(targets), pos(new)
+        assert all(abs(a[t] - b[t]) <= 1 for t in a)
+        seen_different |= new != targets
+    assert seen_different
+
+
+def test_zero_probabilities_and_split_words_leave_the_alignment_alone():
+    from nemo.collections.speechlm2.parts.xattn_stream import perturb_chunk_targets
+
+    targets = [[20, 21], [24], [26]]
+    assert perturb_chunk_targets(targets, _ws, 0.0, 0.0) == targets
+    split = [[20], [21, 24]]  # word 20-21 straddles the chunk boundary
+    assert perturb_chunk_targets(split, _ws, 1.0, 0.0) == split
+
+
+def test_late_moves_go_late_and_never_two_chunks():
+    from nemo.collections.speechlm2.parts.xattn_stream import perturb_chunk_targets
+
+    targets = [[20, 21], [24, 25], [26]]
+    # p_late=1: boundary 0 moves word (20 21) into chunk 1; boundary 1 would move (24 25) into chunk 2
+    new = perturb_chunk_targets(targets, _ws, 1.0, 0.0)
+    assert new == [[], [20, 21], [24, 25, 26]]
+    # p_early=1: boundary 0 moves (24 25) into chunk 0; boundary 1 moves (26) into chunk 1
+    assert perturb_chunk_targets(targets, _ws, 0.0, 1.0) == [[20, 21, 24, 25], [26], []]

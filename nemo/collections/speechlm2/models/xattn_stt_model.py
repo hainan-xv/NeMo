@@ -39,10 +39,13 @@ from nemo.collections.speechlm2.parts.optim_setup import is_frozen
 from nemo.collections.speechlm2.parts.script_prompt import ScriptControls, render_control_prompt
 from nemo.collections.speechlm2.parts.xattn_stream import (
     CrossAttnAdapters,
+    build_text_example,
     collate_text_and_frames,
+    example_chunk_targets,
     extract_text_examples,
     freeze_except_adapters,
     pad_frames,
+    perturb_chunk_targets,
     xattn_greedy_decode,
     xattn_logits,
 )
@@ -62,6 +65,13 @@ _UNSUPPORTED_CFG = {
 
 class XAttnSTTModel(ScriptSTTModel):
     """Frozen text LLM + gated cross-attention adapters over the streaming audio encoder."""
+
+    # K-path band loss (``xattn.band_paths``); 1 = plain forced loss. Class defaults so that a model assembled without
+    # __init__ (unit tests) trains the plain loss.
+    _band_paths = 1
+    _band_p_late = 0.2
+    _band_p_early = 0.05
+    _band_stats = None
 
     def __init__(
         self,
@@ -90,6 +100,18 @@ class XAttnSTTModel(ScriptSTTModel):
                 f"(got {self.core_cfg.attn_backend!r})"
             )
         self._xattn_replay = None
+        # BAND LOSS (approximate, K paths). The forced aligner commits some words a chunk early, and the chunk-marked
+        # history makes the exact banded DP invalid (path-dependent states). Instead: score K nearby alignments (the
+        # forced one plus K-1 boundary jitters) with no gradient, SAMPLE one in proportion to its sequence likelihood,
+        # and train on it. E_k~w[grad(-log p_k)] = grad(-log sum_k p_k): an unbiased gradient of the K-path marginal.
+        # K = 1 is exactly the forced loss.
+        self._band_paths = int(xcfg.get("band_paths", 1))
+        self._band_p_late = float(xcfg.get("band_p_late", 0.2))
+        self._band_p_early = float(xcfg.get("band_p_early", 0.05))
+        if self._band_paths < 1:
+            raise ValueError(f"xattn.band_paths must be >= 1, got {self._band_paths}")
+        if min(self._band_p_late, self._band_p_early) < 0 or self._band_p_late + self._band_p_early > 1:
+            raise ValueError("xattn.band_p_late / band_p_early must be >= 0 and sum to <= 1")
         # OFFLINE encoder: every frame attends the whole utterance (bidirectional, no chunking). The text<->audio
         # interface is unchanged: a token of chunk k still reads only the frames of chunks <= k, so the decode loop and
         # the training mask are the same; only what each frame has already "heard" differs. Not streamable.
@@ -213,8 +235,48 @@ class XAttnSTTModel(ScriptSTTModel):
         need = max(int(f.numel()) for f in frame_chunks)
         if frames.shape[1] < need:  # the last chunk's ceiling past the real audio: a zero frame, as the decoder pads
             frames = F.pad(frames, (0, 0, 0, need - frames.shape[1]))
+        self._band_stats = None
+        if self._band_paths > 1 and self.training:
+            examples = self._band_choose(examples, frame_chunks, frames)
         xb = collate_text_and_frames(examples, frame_chunks, pad_id=self.text_pad_id, device=frames.device)
         return xb, frames[:, : xb.frame_chunk.shape[1]]
+
+    def _band_choose(self, examples, frame_chunks, frames):
+        """Replace each utterance's forced alignment by one sampled from the K candidate alignments (see __init__)."""
+        marker, eot = self._vision_start_id, self._eot_id
+        cands = [list(examples)]
+        for _ in range(self._band_paths - 1):
+            alt = []
+            for ex in examples:
+                instruction, targets = example_chunk_targets(ex, marker, eot)
+                new = perturb_chunk_targets(targets, self._is_word_start, self._band_p_late, self._band_p_early)
+                alt.append(build_text_example(instruction, new, marker, eot))
+            cands.append(alt)
+        nll = []
+        with torch.no_grad():
+            for exs in cands:
+                xbk = collate_text_and_frames(exs, frame_chunks, pad_id=self.text_pad_id, device=frames.device)
+                logits = xattn_logits(
+                    self.llm, self.xattn, xbk, frames[:, : xbk.frame_chunk.shape[1]].detach(), embed=self._embed_tokens
+                )
+                tok = F.cross_entropy(
+                    logits.flatten(0, 1).float(), xbk.labels.flatten(0, 1), ignore_index=IGNORE_INDEX, reduction="none"
+                ).view(xbk.labels.shape)
+                nll.append(tok.sum(1))  # (B,) sequence NLL = -log p(path)
+                del logits, tok
+            logp = -torch.stack(nll)  # (K, B)
+            pick = torch.multinomial(torch.softmax(logp, dim=0).t(), 1).squeeze(1)  # (B,)
+            n_tok = max(int((xbk.labels != IGNORE_INDEX).sum()), 1)
+            self._band_stats = {
+                "band_marginal_nll": -torch.logsumexp(logp, dim=0).sum() / n_tok,
+                "band_forced_nll": -logp[0].sum() / n_tok,
+                "band_forced_weight": torch.softmax(logp, dim=0)[0].mean(),
+            }
+        chosen = [cands[int(k)][b] for b, k in enumerate(pick.tolist())]
+        # a candidate identical to the forced path (e.g. nothing was movable) does not count as a move
+        moved = [not torch.equal(c.chunk_ids, e.chunk_ids) for c, e in zip(chosen, examples)]
+        self._band_stats["band_moved_frac"] = torch.tensor(sum(moved) / max(len(moved), 1))
+        return chosen
 
     def _training_step_inner(self, batch: ScriptBatch, batch_idx: int):
         for m in (self.perception.preprocessor, self.perception.encoder, self.llm):
@@ -248,6 +310,8 @@ class XAttnSTTModel(ScriptSTTModel):
             if adapter.gate is not None:
                 metrics[f"xattn_gate_{key}"] = adapter.gate.detach().float().abs().mean()
             metrics[f"xattn_oproj_rms_{key}"] = adapter.o_proj.weight.detach().float().pow(2).mean().sqrt()
+        if self._band_stats is not None:
+            metrics.update({k: v.detach().float() for k, v in self._band_stats.items()})
         self.log_dict(metrics, on_step=True)
         return {"loss": loss}
 

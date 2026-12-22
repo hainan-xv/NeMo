@@ -33,6 +33,7 @@ from nemo.collections.speechlm2.parts.xattn_stream import (
     CrossAttnAdapters,
     build_text_example,
     collate_text_and_frames,
+    extract_text_examples,
     freeze_except_adapters,
     pad_frames,
     xattn_greedy_decode,
@@ -681,3 +682,73 @@ def test_lora_block_keeps_lora_trainable_on_every_layer_and_is_a_noop_at_init(mo
 def test_lora_block_without_lora_parameters_is_refused(monkeypatch):
     with pytest.raises(ValueError, match="no LoRA parameters"):
         _build(monkeypatch, {"xattn": {"every": 2, "heads": 4}, "lora": {"r": 4}})
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# K-path band loss
+# ---------------------------------------------------------------------------------------------------------------
+BAND_UTT = ([5, 6, 7], [[20, 22], [24], [26, 28]], 9)  # even ids = word starts in the fixture's toy tokenizer
+
+
+def _band_model(k, p_late=0.2, p_early=0.05):
+    m = _model()
+    m._band_paths, m._band_p_late, m._band_p_early = k, p_late, p_early
+    return m
+
+
+def test_band_with_unmoved_paths_is_exactly_the_forced_loss():
+    b = _batch([BAND_UTT, UTTS[0]])
+    plain = _band_model(1)._training_step_inner(b, 0)["loss"]
+    m = _band_model(3, p_late=0.0, p_early=0.0)  # K paths that are all the forced path
+    got = m._training_step_inner(b, 0)["loss"]
+    torch.testing.assert_close(got, plain, atol=1e-6, rtol=0)
+    assert float(m._band_stats["band_moved_frac"]) == 0.0
+    assert abs(float(m._band_stats["band_forced_weight"]) - 1 / 3) < 1e-5
+
+
+def test_band_sampling_follows_the_path_likelihoods():
+    """The picked path is drawn with probability proportional to its sequence likelihood (unbiased band gradient)."""
+    m = _band_model(2, p_late=1.0, p_early=0.0)  # path 1 is deterministic: every boundary moves its last word later
+    b = _batch([BAND_UTT])
+    examples, frame_chunks = extract_text_examples(b.input_tokens, b.seg_ids, b.is_audio, b.prefix_len, VE, VS, EOT)
+    audio, _ = m.perception(b.audios, b.audio_lens)
+    frames = audio[:, : len(frame_chunks[0])]
+    nll = []
+    from nemo.collections.speechlm2.parts.xattn_stream import example_chunk_targets, perturb_chunk_targets
+
+    instr, tg = example_chunk_targets(examples[0], VS, EOT)
+    alt = build_text_example(instr, perturb_chunk_targets(tg, m._is_word_start, 1.0, 0.0), VS, EOT)
+    assert alt.chunk_ids.tolist() != examples[0].chunk_ids.tolist()
+    with torch.no_grad():
+        for ex in (examples[0], alt):
+            xb = collate_text_and_frames([ex], frame_chunks, pad_id=PAD)
+            lg = xattn_logits(m.llm, m.xattn, xb, frames[:, : xb.frame_chunk.shape[1]], embed=m.embed_tokens)[0]
+            nll.append(F.cross_entropy(lg, ex.labels, ignore_index=-100, reduction="sum"))
+    w1 = float(torch.softmax(-torch.stack(nll), 0)[1])
+    torch.manual_seed(0)
+    n, hits = 600, 0
+    with torch.no_grad():
+        for _ in range(n):
+            picked = m._band_choose(examples, frame_chunks, audio)[0]
+            hits += int(picked.chunk_ids.tolist() == alt.chunk_ids.tolist())
+    assert abs(hits / n - w1) < 4 * (w1 * (1 - w1) / n) ** 0.5 + 0.01, (hits / n, w1)
+    assert 0.02 < w1 < 0.98, "the toy is degenerate: the weights say nothing about the sampling"
+
+
+def test_band_marginal_never_exceeds_the_forced_nll_and_training_still_updates_only_adapters_and_encoder():
+    m = _band_model(3)
+    torch.manual_seed(1)
+    out = m._training_step_inner(_batch([BAND_UTT, UTTS[0]]), 0)
+    s = m._band_stats
+    assert float(s["band_marginal_nll"]) <= float(s["band_forced_nll"]) + 1e-6  # the marginal includes the forced path
+    out["loss"].backward()
+    assert all(p.grad is not None for p in m.xattn.parameters() if p.dim() > 1)
+    assert all(p.grad is None for p in m.llm.parameters() if all(p is not q for q in m.xattn.parameters()))
+
+
+def test_band_config_is_validated(monkeypatch):
+    with pytest.raises(ValueError, match="band_paths must be >= 1"):
+        _build(monkeypatch, {"xattn": {"band_paths": 0}})
+    with pytest.raises(ValueError, match="sum to <= 1"):
+        _build(monkeypatch, {"xattn": {"band_paths": 2, "band_p_late": 0.8, "band_p_early": 0.4}})
+    assert _build(monkeypatch, {"xattn": {"band_paths": 3}})._band_paths == 3
