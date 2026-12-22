@@ -270,9 +270,12 @@ class XAttnSTTModel(ScriptSTTModel):
         num_delay_frames: Optional[int] = None,
         capitalization: Optional[bool] = None,
         punctuation: Optional[bool] = None,
+        force_word_start: Optional[bool] = None,
+        return_chunk_ids: bool = False,
         **unsupported,
-    ) -> List[str]:
-        """Chunk-synchronous greedy streaming decode. Returns ``B`` transcripts."""
+    ):
+        """Chunk-synchronous greedy streaming decode. Returns ``B`` transcripts, or ``(texts, per_chunk)`` with
+        ``return_chunk_ids`` (``per_chunk[b] = [[chunk_index, text_emitted_in_that_chunk], ...]``, as SCRIPT's)."""
         if unsupported:
             raise ValueError(
                 f"XAttnSTTModel.generate does not support {sorted(unsupported)}; refusing to silently ignore them"
@@ -302,7 +305,9 @@ class XAttnSTTModel(ScriptSTTModel):
             )
         instr = [self.tokenizer.text_to_ids(p + "\n") for p in prompts]  # same separator the dataset uses
         frames = self.encode_frames(audios, audio_lens, cs)
-        emitted = xattn_greedy_decode(
+        force_ws = self.core_cfg.force_word_start if force_word_start is None else bool(force_word_start)
+        insert_id = self._get_word_start_insert_id() if force_ws else None
+        emitted, chunk_ids = xattn_greedy_decode(
             self.llm,
             self.xattn,
             instr,
@@ -313,5 +318,28 @@ class XAttnSTTModel(ScriptSTTModel):
             pad_id=self.text_pad_id,
             max_new_tokens=max_new_tokens,
             embed=self._embed_tokens,
+            return_chunk_ids=True,
         )
-        return [self.tokenizer.ids_to_text(ids) if ids else "" for ids in emitted]
+        if insert_id is not None:
+            # Same chunk-start repair SCRIPT applies: a chunk whose first token is not a word start would merge onto
+            # the previous chunk's last word ("border ruffian" -> "bordereruffian"). It edits the OUTPUT only; the
+            # model's own tokens stay in its cache, so what it conditions on is untouched.
+            for b in range(B):
+                toks, chunks = [], []
+                for t, k in zip(emitted[b], chunk_ids[b]):
+                    if toks and (not chunks or chunks[-1] != k) and not self._is_word_start(t):
+                        toks.append(insert_id)
+                        chunks.append(k)
+                    toks.append(t)
+                    chunks.append(k)
+                emitted[b], chunk_ids[b] = toks, chunks
+        texts = [self.tokenizer.ids_to_text(ids) if ids else "" for ids in emitted]
+        if not return_chunk_ids:
+            return texts
+        per_chunk = []
+        for ids, ks in zip(emitted, chunk_ids):
+            groups = {}
+            for t, k in zip(ids, ks):
+                groups.setdefault(int(k), []).append(t)
+            per_chunk.append([[k, self.tokenizer.ids_to_text(v) if v else ""] for k, v in sorted(groups.items())])
+        return texts, per_chunk

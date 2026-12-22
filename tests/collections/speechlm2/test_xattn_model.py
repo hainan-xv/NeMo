@@ -116,7 +116,10 @@ def _model(zero_init="out"):
     ]
     m._chunk_size_repr = 3
     m._xattn_replay = None
+    m._is_word_start = lambda t: t % 2 == 0  # stand-in for the tokenizer's "starts with a space" test
+    m._get_word_start_insert_id = lambda: 77
     m.core_cfg = SimpleNamespace(
+        force_word_start=False,
         prompt_control=False,
         val_num_delay_frames=3,
         val_capitalization=True,
@@ -544,3 +547,82 @@ def test_encoder_window_and_full_context_are_mutually_exclusive_and_validated(mo
         )
     with pytest.raises(ValueError, match="non-negative"):
         _build(monkeypatch, {"xattn": {"every": 2, "heads": 4, "encoder_window": [-1, -1]}})
+
+
+def _eval_driver_kwargs(**over):
+    """What scripts/script_leaderboard_eval.py hands to generate(), built by the driver's own function."""
+    import importlib.util
+    import pathlib
+
+    path = pathlib.Path(__file__).resolve().parents[3] / "scripts" / "script_leaderboard_eval.py"
+    spec = importlib.util.spec_from_file_location("script_leaderboard_eval", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    args = SimpleNamespace(
+        system_prompt="Transcribe.",
+        max_new_tokens=4,
+        chunk_size=3,
+        force_word_start=True,
+        max_history_tokens=0,
+        rolling_history_tokens=0,
+        emit_chunk_ids=True,
+        emission_penalty_lambda=0.0,
+        emission_penalty=None,
+        state_machine=False,
+        streaming_encode=False,
+        num_delay_frames=None,
+        capitalization=None,
+        punctuation=None,
+    )
+    for k, v in over.items():
+        setattr(args, k, v)
+    return mod.build_gen_kwargs(args)
+
+
+def test_generate_accepts_exactly_what_the_leaderboard_driver_passes():
+    m = _model()
+    b = _batch(UTTS)
+    kw = _eval_driver_kwargs()
+    assert {"force_word_start", "return_chunk_ids", "generation_config"} <= set(kw)
+    with torch.no_grad():
+        texts, per_chunk = m.generate(audios=b.audios, audio_lens=b.audio_lens, **kw)
+    assert len(texts) == 2 and len(per_chunk) == 2
+    for text, groups in zip(texts, per_chunk):
+        assert " ".join(t for _, t in groups if t) == text  # chunk texts re-assemble the transcript
+        assert [k for k, _ in groups] == sorted({k for k, _ in groups})
+    # without --emit_chunk_ids the driver expects a bare list
+    plain = m.generate(audios=b.audios, audio_lens=b.audio_lens, **_eval_driver_kwargs(emit_chunk_ids=False))
+    assert isinstance(plain, list) and plain == texts
+
+
+def test_force_word_start_inserts_a_space_token_only_where_a_chunk_starts_mid_word():
+    m = _model()
+    # make the decode deterministic and chunk-rich: stub the core decode with known tokens/chunks
+    import nemo.collections.speechlm2.models.xattn_stt_model as mod
+
+    real = mod.xattn_greedy_decode
+    mod.xattn_greedy_decode = lambda *a, **k: ([[2, 4, 5, 6, 3]], [[0, 0, 1, 2, 2]])
+    try:
+        b = _batch([UTTS[0]])
+        base = m.generate(b.audios, b.audio_lens, force_word_start=False, return_chunk_ids=True)
+        fixed = m.generate(b.audios, b.audio_lens, force_word_start=True, return_chunk_ids=True)
+    finally:
+        mod.xattn_greedy_decode = real
+    assert base[0] == ["2 4 5 6 3"] and base[1][0] == [[0, "2 4"], [1, "5"], [2, "6 3"]]
+    # chunk 1 starts with 5 (odd: not a word start) -> 77 is put in front; chunk 2 starts with 6 (even) -> untouched;
+    # the very first token never gets one (there is nothing to merge onto)
+    assert fixed[0] == ["2 4 77 5 6 3"] and fixed[1][0] == [[0, "2 4"], [1, "77 5"], [2, "6 3"]]
+
+
+def test_greedy_decode_chunk_ids_are_consistent_with_the_tokens():
+    m = _model()
+    b = _batch(UTTS)
+    frames = m.encode_frames(b.audios, b.audio_lens, 3)
+    with torch.no_grad():
+        toks, chunks = xattn_greedy_decode(
+            m.llm, m.xattn, [[5, 6]] * 2, frames, 3, VS, EOT, PAD, 4, embed=m.embed_tokens, return_chunk_ids=True
+        )
+        plain = xattn_greedy_decode(m.llm, m.xattn, [[5, 6]] * 2, frames, 3, VS, EOT, PAD, 4, embed=m.embed_tokens)
+    assert toks == plain
+    for t, c in zip(toks, chunks):
+        assert len(t) == len(c) and c == sorted(c)

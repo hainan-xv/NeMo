@@ -357,7 +357,8 @@ def xattn_greedy_decode(
     pad_id: int,
     max_new_tokens: int,
     embed=None,
-) -> List[List[int]]:
+    return_chunk_ids: bool = False,
+):
     """Chunk-synchronous greedy decode of ``B`` utterances with one batched KV cache.
 
     Chunk ``k`` runs when its audio has arrived: feed ``<c>``, then greedily emit words until ``<eot>``, with the
@@ -400,6 +401,7 @@ def xattn_greedy_decode(
         llm(inputs_embeds=embed(ids), attention_mask=attn, position_ids=pos, past_key_values=cache, use_cache=True)
 
     out: List[List[int]] = [[] for _ in range(B)]
+    chunk_of: List[List[int]] = [[] for _ in range(B)]  # chunk that emitted each token, for the latency metric
     for k in range(max(n_chunks)):
         cnt = int(((fchunk <= k) & fvalid).sum(-1).max())
         a_k, c_k, v_k = audio[:, :cnt], fchunk[:, :cnt], fvalid[:, :cnt]
@@ -428,6 +430,7 @@ def xattn_greedy_decode(
                         nxt[b] = eot_id  # budget spent: close the chunk
                     else:
                         out[b].append(int(nxt[b]))
+                        chunk_of[b].append(k)
                         n_emitted[b] += 1
             tok = torch.where(running, nxt, torch.full_like(nxt, pad_id))
-    return out
+    return (out, chunk_of) if return_chunk_ids else out
