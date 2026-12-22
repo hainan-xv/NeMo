@@ -1,0 +1,118 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,booktabs,graphicx,xcolor,listings,tikz,hyperref}
+\usetikzlibrary{arrows.meta,positioning,fit}
+\lstset{basicstyle=\ttfamily\small,breaklines=true,frame=single}
+\newcommand{\Wq}{W_Q}\newcommand{\Wk}{W_K}\newcommand{\Wv}{W_V}\newcommand{\Wo}{W_O}
+
+\title{Two-Stream Streaming ASR with Gated Cross-Attention\\
+\large A frozen text LLM coupled to a streaming encoder (\texttt{XAttnSTTModel})}
+\author{}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We describe a two-stream streaming speech recognizer. A frozen decoder-only LLM (Qwen3-4B) sees \emph{only text}; a separate trainable streaming encoder produces audio features; and cross-attention adapters inserted after selected LLM layers let text states read the audio. Training is a single teacher-forced pass, yet it is mathematically identical to chunk-by-chunk cached decoding. Two components, a learned relative-chunk-distance bias and a learned null key/value, were each shown necessary on toy problems. At 96k steps the averaged checkpoints reach a seven-corpus leaderboard macro WER of 5.51 (streaming encoder) and 5.15 (bounded bidirectional encoder window of $\pm70$ frames).
+\end{abstract}
+
+\section{Motivation}
+The earlier single-stream SCRIPT models feed audio frames through the LLM itself. Our attempts to protect the LLM's text ability while doing so (injecting audio at layer 32 with the top layers trained; frozen layers plus LoRA) either plateaued at val\_wer $\approx 0.16$ or never left val\_wer $=1.0$ with empty hypotheses. The two-stream design removes the question: the LLM never processes audio, so its text pathway is untouched at initialisation, and audio influences it only through explicit, zero-initialised adapters.
+
+\section{Architecture overview}
+\begin{center}
+\begin{tikzpicture}[node distance=7mm, box/.style={draw,rounded corners,align=center,minimum width=3.2cm,minimum height=8mm},
+  frozen/.style={box,fill=blue!8}, train/.style={box,fill=orange!15}]
+  \node[train] (enc) {Streaming encoder\\(FastConformer, trainable)};
+  \node[train,below=of enc] (perc) {\texttt{perception} projection\\(to LLM width, 2560)};
+  \node[frozen,right=2.2cm of enc] (emb) {Token embeddings\\(frozen)};
+  \node[frozen,below=of emb] (l1) {LLM layers $0..3$ (frozen)};
+  \node[train,below=of l1] (x1) {Cross-attn adapter 1};
+  \node[frozen,below=of x1] (l2) {LLM layers $4..7$ (frozen)};
+  \node[train,below=of l2] (x2) {Cross-attn adapter 2};
+  \node[below=3mm of x2] (dots) {$\vdots$};
+  \node[train,below=3mm of dots] (x9) {Cross-attn adapter 9 (after layer 35)};
+  \node[frozen,below=of x9] (head) {LM head (frozen)};
+  \draw[-{Stealth}] (enc)--(perc);
+  \draw[-{Stealth}] (emb)--(l1); \draw[-{Stealth}] (l1)--(x1); \draw[-{Stealth}] (x1)--(l2);
+  \draw[-{Stealth}] (l2)--(x2); \draw[-{Stealth}] (x2)--(dots); \draw[-{Stealth}] (dots)--(x9); \draw[-{Stealth}] (x9)--(head);
+  \draw[-{Stealth},dashed] (perc.east) -| ++(1.1,0) |- (x1.west);
+  \draw[-{Stealth},dashed] (perc.east) -| ++(1.1,0) |- (x2.west);
+  \draw[-{Stealth},dashed] (perc.east) -| ++(1.1,0) |- (x9.west);
+\end{tikzpicture}
+\end{center}
+Blue boxes are frozen, orange boxes are trained. Dashed arrows carry the projected audio frames, used as keys and values.
+
+\paragraph{Components.}
+\begin{itemize}
+  \item \textbf{Text LLM.} Qwen3-4B (36 layers, hidden size $d=2560$), entirely frozen, including the embedding table and the LM head.
+  \item \textbf{Audio encoder.} A FastConformer warm-started from the c14 base run, plus its \texttt{perception} projection to width $d$. Both are trained; the encoder is the only path by which audio reaches the loss.
+  \item \textbf{Adapters.} Nine gated cross-attention modules after LLM layers $3,7,\dots,35$ (every 4th layer), 20 heads, head size 128, 236.0M parameters in total. Trainable parameters overall: 847.8M. Adapters use $10\times$ the base learning rate (\texttt{xattn\_lr\_mult}).
+\end{itemize}
+
+\section{Text sequence and chunk protocol}
+Audio is processed in chunks of 14 encoder frames. Each utterance becomes one causal text sequence:
+\begin{center}
+\texttt{instruction | <c> w w <eot> | <c> <eot> | <c> w <eot> | $\dots$}
+\end{center}
+Each token carries the index of the chunk it belongs to (the instruction carries $-1$). \texttt{<c>} is an \emph{injected} marker (the vision-start id), the first token of every chunk, never predicted. A chunk with no new words is simply \texttt{<c> <eot>}. The instruction is the training system prompt (``You are doing streaming speech recognition\ldots''), with prompt control on and the chunk size not named. Targets are the distilled-alignment words with a delay of 3 frames, as in the base SCRIPT data; the loss is cross-entropy on next-token targets aligned to input positions.
+
+\paragraph{Visibility rule.} A token in chunk $k\ge0$ may attend exactly the audio frames of chunks $\le k$; instruction tokens attend no audio. Because a token's chunk is fixed by its own position, its hidden state never depends on later audio. Hence one teacher-forced pass over the whole sequence computes the same quantities as decoding chunk by chunk with a KV cache (verified by a unit test comparing the two).
+
+\section{Gated cross-attention adapter}
+Let $h\in\mathbb{R}^{T\times d}$ be the text hidden states after an LLM layer, $a\in\mathbb{R}^{F\times d}$ the projected audio frames, $c(i)$ the chunk of token $i$ and $c'(j)$ the chunk of frame $j$. Per head $m$:
+\begin{align}
+q_i &= \Wq^{m}\,\mathrm{RMSNorm}(h_i), \quad k_j=\Wk^m a_j,\quad v_j=\Wv^m a_j,\\
+s_{ij}^m &= \frac{q_i^\top k_j}{\sqrt{d_h}} + b^m_{\min(\max(c(i)-c'(j),0),R)},\qquad j\in\mathcal V(i)=\{j: c'(j)\le c(i)\},\\
+h_i' &= h_i + \Wo\big[\mathrm{softmax}_j(s_{ij})\,v\big]_{\text{heads}} .
+\end{align}
+The softmax runs over the visible frames \emph{plus one learned null slot} (below). The bias table $b\in\mathbb{R}^{H\times(R+1)}$ has $R=8$ (distances $\ge8$ share a slot).
+
+\paragraph{Zero initialisation.} $\Wo$ is zero-initialised (\texttt{zero\_init=out}, the default), so the model equals the frozen LLM exactly at step 0 and gradients reach $\Wo$ and, through the product, the other projections immediately. A Flamingo-style $\tanh$ gate is available (\texttt{zero\_init=gate}) but starts with gradient only on the gate scalar, a slow saddle, so it is not used.
+
+\paragraph{Necessity of the two additions.}
+\begin{itemize}
+  \item \emph{Relative-chunk bias $b$.} Audio keys carry no chunk identity, so without it a token cannot tell the new chunk's frames from older ones. On a copy toy: word accuracy 0.63 without, 1.00 with.
+  \item \emph{Null key/value.} Without a slot to attend to, the output is a mixture of audio values at every position of a chunk and the audio can never be switched off (e.g.\ for \texttt{<eot>}). End to end on the toy: 0/40 exact transcripts without, 34/40 with. $k_\varnothing, v_\varnothing$ are zero-initialised, with a zero bias entry.
+\end{itemize}
+
+\section{Encoder context variants}
+\begin{center}
+\begin{tabular}{lll}\toprule
+Run & Encoder attention & Notes\\\midrule
+\texttt{qwen4b\_c14\_xattn\_dfw} & chunked-limited, context $[84,13]$ & streaming\\
+\texttt{qwen4b\_c14\_xattn\_bidir70\_dfw} & regular, sliding window $[70,70]$ & bounded bidirectional\\\bottomrule
+\end{tabular}
+\end{center}
+The $[70,70]$ window is a symmetric sliding window (\texttt{encoder\_window}); a frame's output depends only on frames within the window, so appending audio cannot change earlier frames beyond the window (checked on a real \texttt{ConformerEncoder}). A fully unbounded context ($[-1,-1]$) was rejected because behaviour on utterance lengths unseen in training is unpredictable. The text/audio interface stays chunked in both variants, so the visibility rule above is unchanged; only the encoder is allowed to look ahead.
+
+\section{Training and decoding}
+\paragraph{Training.} Hydra config \texttt{cmp\_script\_distil}; chunk 14, delay 3, forced loss, dense attention, bf16-true, 4 nodes $\times$ 8 GPUs, AdamW with lr $10^{-4}$ (adapters $\times10$), \texttt{init\_from\_ckpt\_prefixes=[perception.]}. Activation checkpointing is off by default. If it is on, the layer hook can be replayed in backward; the model's \texttt{backward()} re-publishes the audio for that case.
+
+\paragraph{Decoding.} Batched, chunk-synchronous greedy decoding with a KV cache. For each chunk: inject \texttt{<c>}, generate until \texttt{<eot>} (or a token cap), then append the next chunk's frames. Rows of different length use left-padded instruction prefill, per-row RoPE positions and masked pad slots. A word-start fix is applied to the output text at chunk starts (\texttt{force\_word\_start}). A cached-vs-recompute reference test covers the decode.
+
+\section{Results}
+Leaderboard WER (\%) at chunk 14, delay 3, averaged checkpoints (5 each, steps 84k--96k and 78k--94k):
+\begin{center}
+\begin{tabular}{lrr}\toprule
+Corpus & Streaming & Bidir $\pm70$\\\midrule
+AMI & 9.24 & 8.66\\ Earnings22 & 10.32 & 9.81\\ GigaSpeech & 7.96 & 7.51\\
+LibriSpeech test-clean & 1.67 & 1.59\\ LibriSpeech test-other & 3.87 & 3.18\\
+SPGISpeech & 3.31 & 3.17\\ VoxPopuli & 2.18 & 2.15\\\midrule
+\textbf{Macro} & \textbf{5.51} & \textbf{5.15}\\\bottomrule
+\end{tabular}
+\end{center}
+Earlier SCRIPT streaming models (delay 3) score 5.43--5.73 on the same set, and earlier offline/full-context models (delay 0) 5.08--5.47. The streaming xattn model therefore matches, but does not beat, the single-stream streaming SCRIPT models; the bounded-bidirectional variant is at the level of the offline ones. Checkpoints are not matched in training steps against those earlier runs.
+
+\section{Verification}
+Unit tests (\texttt{test\_xattn\_stream.py}, \texttt{test\_xattn\_model.py}) cover: zero-init exactness; a per-position loop reference including null and bias; training equals cached chunk-by-chunk decode; no leakage of future audio; gradients reaching only adapters and encoder; checkpoint replay; padding invariance; batched cached decode equals recompute; the leaderboard driver's own generate kwargs; and an end-to-end toy trained through the real training step then decoded (at least 30/40 exact).
+
+\section{Limitations}
+\begin{itemize}
+  \item The frozen LLM and embedding table cannot adapt to ASR-specific vocabulary or formatting; all adaptation goes through 236M adapter parameters and the encoder.
+  \item The $\pm70$ window variant has only been evaluated on the leaderboard utterance lengths; its behaviour on much longer utterances has not been tested.
+  \item bf16 numerical behaviour of the cached decode was not separately verified.
+\end{itemize}
+
+\end{document}
