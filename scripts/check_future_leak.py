@@ -51,6 +51,7 @@ def main():
         cnt = 0
         ctrl = 0.0
         earlier = 0.0
+        after = torch.zeros(3)
         used = 0
         for it in items:
             audios, lens = load_audio_batch([it["path"]], 0.0)
@@ -73,6 +74,9 @@ def main():
                 for d in range(NB):
                     prof[d] += r[nb - 1 - d].item()
                 earlier = max(earlier, r[: nb - NB].max().item())
+                # POSITIVE CONTROL: frames at/after the boundary MUST change, else the test proves nothing.
+                ra = rel(fa[nb : nb + cs], fb[nb : nb + cs])
+                after += torch.tensor([ra[0].item(), ra.mean().item(), float(len(ra))])
                 cnt += 1
             used += 1
             if used >= 12:
@@ -82,6 +86,10 @@ def main():
         for d in range(NB):
             print(f"  {d:2d}: {prof[d].item() / max(cnt, 1):.4f}")
         print(f"  max over frames >= {NB} back: {earlier:.4f}")
+        print(
+            f"  POSITIVE CONTROL, frames after the boundary: first-frame rel err {after[0].item() / max(cnt, 1):.4f}, "
+            f"chunk-mean {after[1].item() / max(cnt, 1):.4f}  (must be clearly > 0)"
+        )
 
 
 if __name__ == "__main__":
