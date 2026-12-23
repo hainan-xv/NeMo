@@ -767,6 +767,7 @@ def test_streaming_encode_swaps_in_the_cache_aware_encoder_and_is_refused_for_wi
         return real(audios, audio_lens, cs)  # same frames, so the decode must be unchanged
 
     monkeypatch.setattr(mod, "streaming_encode_frames", fake_streaming)
+    monkeypatch.setattr(m, "_offline_frame_counts", lambda a, l: [f.shape[0] for f in real(a, l, 3)], raising=False)
     with torch.no_grad():
         plain = m.generate(b.audios, b.audio_lens)
         streamed = m.generate(b.audios, b.audio_lens, streaming_encode=True)
@@ -774,3 +775,13 @@ def test_streaming_encode_swaps_in_the_cache_aware_encoder_and_is_refused_for_wi
     m._enc_window = [70, 70]
     with pytest.raises(ValueError, match="chunk-limited"):
         m.generate(b.audios, b.audio_lens, streaming_encode=True)
+
+
+def test_streaming_frames_are_matched_to_the_one_shot_encoders_frame_count():
+    from nemo.collections.speechlm2.parts.xattn_stream import match_frame_counts
+
+    f = [torch.ones(5, 2), torch.ones(9, 2)]
+    out = match_frame_counts(f, [6, 7])
+    assert [o.shape[0] for o in out] == [6, 7]
+    assert out[0][5].abs().sum() == 0 and out[0][:5].eq(1).all()  # the missing trailing frame is a zero frame
+    assert out[1].eq(1).all()  # truncated, not altered

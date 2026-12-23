@@ -46,6 +46,7 @@ from nemo.collections.speechlm2.parts.xattn_stream import (
     example_chunk_targets,
     extract_text_examples,
     freeze_except_adapters,
+    match_frame_counts,
     pad_frames,
     perturb_chunk_targets,
     xattn_greedy_decode,
@@ -337,6 +338,24 @@ class XAttnSTTModel(ScriptSTTModel):
     # Inference
     # ------------------------------------------------------------------
     @torch.no_grad()
+    def _offline_frame_counts(self, audios: Tensor, audio_lens: Tensor) -> List[int]:
+        """Frames the one-shot encoder returns per utterance (mel length through the subsampling formula)."""
+        from nemo.collections.asr.parts.submodules.subsampling import calc_length
+
+        p = self.perception
+        _, mel_len = p.preprocessor(input_signal=audios, length=audio_lens)
+        pe = p.encoder.pre_encode
+        n = calc_length(
+            mel_len,
+            all_paddings=pe._left_padding + pe._right_padding,
+            kernel_size=pe._kernel_size,
+            stride=pe._stride,
+            ceil_mode=pe._ceil_mode,
+            repeat_num=pe._sampling_num,
+        )
+        return [int(x) for x in n]
+
+    @torch.no_grad()
     def generate(
         self,
         audios: Tensor,
@@ -393,6 +412,7 @@ class XAttnSTTModel(ScriptSTTModel):
             if hasattr(self, "_select_vocab_for_chunk"):
                 self._select_vocab_for_chunk(cs)
             frames = streaming_encode_frames(self, audios, audio_lens, cs)
+            frames = match_frame_counts(frames, self._offline_frame_counts(audios, audio_lens))
             if os.environ.get("XATTN_ENC_DIFF"):  # TEMPORARY diagnostic: streaming vs one-shot masked frames
                 off = self.encode_frames(audios, audio_lens, cs)
                 self._set_encoder_att_context(cs, recompute_streaming=True)

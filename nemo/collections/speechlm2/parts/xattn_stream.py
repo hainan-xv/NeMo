@@ -501,3 +501,19 @@ def xattn_greedy_decode(
                         n_emitted[b] += 1
             tok = torch.where(running, nxt, torch.full_like(nxt, pad_id))
     return (out, chunk_of) if return_chunk_ids else out
+
+
+def match_frame_counts(frames: Sequence[Tensor], counts: Sequence[int]) -> List[Tensor]:
+    """Zero-pad / truncate each ``(T_b, H)`` frame tensor to ``counts[b]`` frames.
+
+    The decode runs ``ceil(T_b / chunk)`` chunks, and with an emission delay the last words of an utterance are emitted
+    in the chunk AFTER the audio ends. The one-shot encoder the model trained with returns one frame more than the
+    cache-aware streaming one, which on some lengths is exactly the chunk that flushes them: without matching the counts
+    the streaming decode silently drops the end of the transcript."""
+    out = []
+    for f, n in zip(frames, counts):
+        n = int(n)
+        if f.shape[0] < n:
+            f = torch.cat([f, f.new_zeros(n - f.shape[0], *f.shape[1:])], dim=0)
+        out.append(f[:n])
+    return out
