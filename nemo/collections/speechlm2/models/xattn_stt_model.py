@@ -419,6 +419,10 @@ class XAttnSTTModel(ScriptSTTModel):
                 for b in range(len(off)):  # TEMPORARY: XATTN_ENC_MIX=k keeps the first k chunks' OFFLINE frames
                     k = int(os.environ.get("XATTN_ENC_MIX", "0")) * cs
                     frames[b] = torch.cat([off[b][:k], frames[b][k:]], 0)[: frames[b].shape[0]]
+                    kl = int(os.environ.get("XATTN_ENC_MIXLAST", "0")) * cs  # TEMPORARY: offline frames for the TAIL
+                    if kl:
+                        n = frames[b].shape[0]
+                        frames[b] = torch.cat([frames[b][: n - kl], off[b][n - kl : n]], 0)
                 for b in range(min(2, len(off))):
                     n = min(off[b].shape[0], frames[b].shape[0])
                     errs = [
