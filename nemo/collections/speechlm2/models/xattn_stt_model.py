@@ -429,7 +429,7 @@ class XAttnSTTModel(ScriptSTTModel):
                         round(
                             ((frames[b][i : i + cs] - off[b][i : i + cs]).norm() / off[b][i : i + cs].norm()).item(), 3
                         )
-                        for i in range(0, n - cs + 1, cs)
+                        for i in range(0, n, cs)
                     ]
                     logging.warning(
                         "ENCDIFF cs=%d utt=%d frames(stream/off)=%d/%d per-chunk rel err=%s",
@@ -437,7 +437,7 @@ class XAttnSTTModel(ScriptSTTModel):
                         b,
                         frames[b].shape[0],
                         off[b].shape[0],
-                        errs[::4][:40],
+                        errs[:3] + errs[-5:],
                     )
         else:
             frames = self.encode_frames(audios, audio_lens, cs)
