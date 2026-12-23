@@ -26,7 +26,7 @@ export PYTHONPATH=/code/.:\${PYTHONPATH}
 export HF_HOME=/hfcache/ HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false
 python scripts/check_future_leak.py --ckpt_path "${CKPT}" --model_class nemo.collections.speechlm2.models.xattn_stt_model.XAttnSTTModel \
   --cache_dir "${OUT}/leaderboard_cache" --output_dir /tmp/fl --dtype fp32 --prompt_control --pretrained_asr "${PRETRAINED_ASR}" \
-  --datasets librispeech/test.other,gigaspeech_cleaned/test
+  --datasets librispeech:test.other,gigaspeech_cleaned:test
 EOC
 srun --container-image="$CONTAINER" --container-mounts="/lustre/fsw:/lustre/fsw,${CODE}:/code,${OUT}/hf_cache:/hfcache/" \
   bash "${OUT}/results/SpeechlmScript2/${EXP}/future_leak/cmd.sh"
