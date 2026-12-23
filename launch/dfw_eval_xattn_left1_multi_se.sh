@@ -14,7 +14,7 @@
 #SBATCH --exclude=pool0-00407,pool0-01815
 set -euo pipefail
 
-# Seven-corpus leaderboard eval of the streaming left1 MULTI-CHUNK xattn model (trained at 14/28/42) at the latest single ckpt, delay 3. Chunk size from $CHUNK_SIZE.
+# Seven-corpus leaderboard eval of the streaming left1 MULTI-CHUNK xattn model (trained at 14/28/42) at the averaged ckpt, delay 3. Chunk size from $CHUNK_SIZE.
 # Decode conditions are the training ones (read from the run's exp_config.yaml): the data.dataset.system_prompt, prompt
 # control on with the chunk size NOT named in the instruction, capitalization + punctuation on.
 # The checkpoint records its own cfg, including model.xattn, so the encoder context is rebuilt as trained.
@@ -27,7 +27,8 @@ export CACHE_DIR="${OUTPUT_PREFIX}/leaderboard_cache"
 export H_DIR="${DFW}/users/heh"
 export PROJECT=SpeechlmScript2
 export EXP_NAME=qwen4b_xattn_left1_multi_dfw
-export RUN_AVERAGING=0 USE_LAST=1   # early run: latest single (-last) ckpt
+export RUN_AVERAGING=1   # average the non-last ckpts kept by the run (cached)
+export FORCE_AVERAGE=0 USE_LAST=0
 export STREAMING_ENCODE=1   # cache-aware encoder run chunk by chunk (label gets _se)
 export CHUNK_SIZE="${CHUNK_SIZE:-14}"   # 14, 28 or 42: sbatch --export=ALL,CHUNK_SIZE=28 (each size is its own results dir)
 export NUM_DELAY_FRAMES=3

@@ -189,6 +189,13 @@ def resolve_att_context(model, chunk_size: int, left_context: int = None, full_c
     left = int(left_context) if left_context is not None else default_left
     want = [left, int(chunk_size) - 1]
 
+    # MULTI-CHUNK CHAT arm: its encoder is CONFIGURED with one context ([left, 13]) and the model re-points the look-ahead per batch from
+    # `chunk_size_candidates` (see EncDecCHATBPEModel._apply_chunk_size), so every candidate is a trained setting even though
+    # att_context_size_all lists only one.
+    cands = getattr(model, "chunk_size_candidates", None)
+    if want not in supported and cands and int(chunk_size) in [int(c) for c in cands] and left == getattr(model, "_att_left", None):
+        return want
+
     if want not in supported:
         opts = ", ".join(f"chunk={c[1] + 1} ({(c[1] + 1) * _FRAME_SECONDS:.2f}s) -> {c}" for c in supported)
         raise ValueError(
