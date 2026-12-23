@@ -33,7 +33,8 @@ export FORCE_AVERAGE=0
 export CHUNK_SIZE=14
 export NUM_DELAY_FRAMES=0   # full-context encoder: never a delay
 export MAX_NEW_TOKENS=64
-export PROMPT_CONTROL=1 CAPITALIZATION=1 PUNCTUATION=1 FORCE_WORD_START=1 EMIT_CHUNK_IDS=1
+export PROMPT_CONTROL=1 FORCE_WORD_START=1 EMIT_CHUNK_IDS=1
+export CAPITALIZATION="${CAPITALIZATION:-1}" PUNCTUATION="${PUNCTUATION:-1}"   # env override: sbatch --export=ALL,PUNCTUATION=0
 export MODEL_CLASS=nemo.collections.speechlm2.models.xattn_stt_model.XAttnSTTModel
 export SYSTEM_PROMPT="You are doing streaming speech recognition. Given the transcript so far and the representation of the next audio chunk, output the words spoken in that chunk."
 exec bash "${CODE_DIR}/launch/eval_leaderboard.sh"
