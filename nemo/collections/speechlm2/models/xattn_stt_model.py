@@ -413,7 +413,7 @@ class XAttnSTTModel(ScriptSTTModel):
                         b,
                         frames[b].shape[0],
                         off[b].shape[0],
-                        errs[:12],
+                        errs[::4][:40],
                     )
         else:
             frames = self.encode_frames(audios, audio_lens, cs)
