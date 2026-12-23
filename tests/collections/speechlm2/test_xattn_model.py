@@ -752,3 +752,25 @@ def test_band_config_is_validated(monkeypatch):
     with pytest.raises(ValueError, match="sum to <= 1"):
         _build(monkeypatch, {"xattn": {"band_paths": 2, "band_p_late": 0.8, "band_p_early": 0.4}})
     assert _build(monkeypatch, {"xattn": {"band_paths": 3}})._band_paths == 3
+
+
+def test_streaming_encode_swaps_in_the_cache_aware_encoder_and_is_refused_for_windowed_encoders(monkeypatch):
+    import nemo.collections.speechlm2.models.xattn_stt_model as mod
+
+    m = _model()
+    b = _batch(UTTS)
+    calls = []
+    real = m.encode_frames
+
+    def fake_streaming(model, audios, audio_lens, cs):
+        calls.append(cs)
+        return real(audios, audio_lens, cs)  # same frames, so the decode must be unchanged
+
+    monkeypatch.setattr(mod, "streaming_encode_frames", fake_streaming)
+    with torch.no_grad():
+        plain = m.generate(b.audios, b.audio_lens)
+        streamed = m.generate(b.audios, b.audio_lens, streaming_encode=True)
+    assert calls and streamed == plain
+    m._enc_window = [70, 70]
+    with pytest.raises(ValueError, match="chunk-limited"):
+        m.generate(b.audios, b.audio_lens, streaming_encode=True)

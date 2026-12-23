@@ -36,6 +36,7 @@ from nemo.collections.speechlm2.data.script_dataset import ScriptBatch, ScriptST
 from nemo.collections.speechlm2.data.streaming_stt_dataset import IGNORE_INDEX
 from nemo.collections.speechlm2.models.script_model import ScriptSTTModel
 from nemo.collections.speechlm2.parts.optim_setup import is_frozen
+from nemo.collections.speechlm2.parts.script_fsm import streaming_encode_frames
 from nemo.collections.speechlm2.parts.script_prompt import ScriptControls, render_control_prompt
 from nemo.collections.speechlm2.parts.xattn_stream import (
     CrossAttnAdapters,
@@ -348,6 +349,7 @@ class XAttnSTTModel(ScriptSTTModel):
         punctuation: Optional[bool] = None,
         force_word_start: Optional[bool] = None,
         return_chunk_ids: bool = False,
+        streaming_encode: bool = False,
         **unsupported,
     ):
         """Chunk-synchronous greedy streaming decode. Returns ``B`` transcripts, or ``(texts, per_chunk)`` with
@@ -380,7 +382,18 @@ class XAttnSTTModel(ScriptSTTModel):
                 f"generate() got {sorted(asked)} but prompt_control=False, so the model never learned them"
             )
         instr = [self.tokenizer.text_to_ids(p + "\n") for p in prompts]  # same separator the dataset uses
-        frames = self.encode_frames(audios, audio_lens, cs)
+        if streaming_encode:
+            # The cache-aware encoder run chunk by chunk (what a deployed stream does), in place of the default one-shot
+            # masked forward. A sliding-window / full-context encoder has no chunk-causal streaming form.
+            if getattr(self, "_enc_window", None) is not None or getattr(self, "_enc_full", False):
+                raise ValueError(
+                    "streaming_encode needs a chunk-limited encoder; this model's encoder is windowed/full"
+                )
+            if hasattr(self, "_select_vocab_for_chunk"):
+                self._select_vocab_for_chunk(cs)
+            frames = streaming_encode_frames(self, audios, audio_lens, cs)
+        else:
+            frames = self.encode_frames(audios, audio_lens, cs)
         force_ws = self.core_cfg.force_word_start if force_word_start is None else bool(force_word_start)
         insert_id = self._get_word_start_insert_id() if force_ws else None
         emitted, chunk_ids = xattn_greedy_decode(
