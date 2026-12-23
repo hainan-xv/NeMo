@@ -24,7 +24,6 @@ Enable with a ``model.xattn`` block::
     model:
       xattn: {layers: null, every: 4, heads: 16, num_rel: 8, zero_init: out, left_chunks: 0, lr_mult: 1.0}
 """
-import os
 from contextlib import contextmanager
 from typing import List, Optional, Tuple, Union
 
@@ -413,32 +412,6 @@ class XAttnSTTModel(ScriptSTTModel):
                 self._select_vocab_for_chunk(cs)
             frames = streaming_encode_frames(self, audios, audio_lens, cs, flush_frames=1)
             frames = match_frame_counts(frames, self._offline_frame_counts(audios, audio_lens))
-            if os.environ.get("XATTN_ENC_DIFF"):  # TEMPORARY diagnostic: streaming vs one-shot masked frames
-                off = self.encode_frames(audios, audio_lens, cs)
-                self._set_encoder_att_context(cs, recompute_streaming=True)
-                for b in range(len(off)):  # TEMPORARY: XATTN_ENC_MIX=k keeps the first k chunks' OFFLINE frames
-                    k = int(os.environ.get("XATTN_ENC_MIX", "0")) * cs
-                    frames[b] = torch.cat([off[b][:k], frames[b][k:]], 0)[: frames[b].shape[0]]
-                    kl = int(os.environ.get("XATTN_ENC_MIXLAST", "0")) * cs  # TEMPORARY: offline frames for the TAIL
-                    if kl:
-                        n = frames[b].shape[0]
-                        frames[b] = torch.cat([frames[b][: n - kl], off[b][n - kl : n]], 0)
-                for b in range(min(2, len(off))):
-                    n = min(off[b].shape[0], frames[b].shape[0])
-                    errs = [
-                        round(
-                            ((frames[b][i : i + cs] - off[b][i : i + cs]).norm() / off[b][i : i + cs].norm()).item(), 3
-                        )
-                        for i in range(0, n, cs)
-                    ]
-                    logging.warning(
-                        "ENCDIFF cs=%d utt=%d frames(stream/off)=%d/%d per-chunk rel err=%s",
-                        cs,
-                        b,
-                        frames[b].shape[0],
-                        off[b].shape[0],
-                        errs[:3] + errs[-5:],
-                    )
         else:
             frames = self.encode_frames(audios, audio_lens, cs)
         force_ws = self.core_cfg.force_word_start if force_word_start is None else bool(force_word_start)
