@@ -105,12 +105,13 @@ def streaming_encode_frames(model, audios: Tensor, audio_lens: Tensor, chunk_siz
 
     out: List[List[Tensor]] = [[] for _ in range(B)]
     for k in range(max_chunks):
-        wavs = []
+        wavs, valid = [], []
         for b in range(B):
             s = 0 if k == 0 else k * chunk_samples - shift
             e = min((k + 1) * chunk_samples - shift, n_samples[b])
             w = audios[b, s:e] if e > s else audios.new_zeros(0)
             want = chunk_samples - shift if k == 0 else chunk_samples
+            valid.append(int(w.shape[0]))  # real samples; the rest of the chunk is padding the encoder must mask
             if int(w.shape[0]) < want:
                 w = F.pad(w, (0, want - int(w.shape[0])))
             wavs.append(w)
@@ -120,7 +121,7 @@ def streaming_encode_frames(model, audios: Tensor, audio_lens: Tensor, chunk_siz
         # AttributeError: 'Tensor' object has no attribute 'stream_id' --
         # i.e. generate(streaming_encode=True) could never have run.
         frames_in = [
-            Frame(samples=w, stream_id=b, is_first=(k == 0), is_last=False, length=int(w.shape[0]))
+            Frame(samples=w, stream_id=b, is_first=(k == 0), is_last=False, length=valid[b])
             for b, w in enumerate(wavs)
         ]
         features, right_paddings = buf.update(frames_in)
