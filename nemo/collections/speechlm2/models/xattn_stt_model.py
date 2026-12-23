@@ -411,7 +411,7 @@ class XAttnSTTModel(ScriptSTTModel):
                 )
             if hasattr(self, "_select_vocab_for_chunk"):
                 self._select_vocab_for_chunk(cs)
-            frames = streaming_encode_frames(self, audios, audio_lens, cs)
+            frames = streaming_encode_frames(self, audios, audio_lens, cs, flush_frames=1)
             frames = match_frame_counts(frames, self._offline_frame_counts(audios, audio_lens))
             if os.environ.get("XATTN_ENC_DIFF"):  # TEMPORARY diagnostic: streaming vs one-shot masked frames
                 off = self.encode_frames(audios, audio_lens, cs)

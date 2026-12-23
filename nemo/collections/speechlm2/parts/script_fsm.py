@@ -60,13 +60,19 @@ from nemo.collections.speechlm2.parts.script import AUDIO_TOKEN_IDX, BRANCH_SCHE
 
 
 @torch.no_grad()
-def streaming_encode_frames(model, audios: Tensor, audio_lens: Tensor, chunk_size: int) -> List[Tensor]:
+def streaming_encode_frames(
+    model, audios: Tensor, audio_lens: Tensor, chunk_size: int, flush_frames: int = 0
+) -> List[Tensor]:
     """Encode with the CACHE-AWARE streaming encoder, chunk by chunk.
 
     Mirrors the perception half of ``_generate_dynamic_streaming``: a mel feature
     buffer is fed ``chunk_size`` frames' worth of samples at a time, and the
     conformer runs with ``streaming=True`` carrying its channel/time caches
     across chunks.
+
+    ``flush_frames`` appends that many frames of trailing silence before encoding, as a deployed stream does when the
+    audio ends: the one-shot encoder emits about one frame more than the audio's frame count (its conv front-end pads the
+    end), and without a flush the cache-aware encoder never emits it.
 
     Returns the same structure as :meth:`ScriptSTTModel.encode_frames` -- ``B``
     tensors of ``(n_frames_b, H)`` -- so it is a drop-in replacement.
@@ -96,6 +102,9 @@ def streaming_encode_frames(model, audios: Tensor, audio_lens: Tensor, chunk_siz
     # later frames with the offline grid.
     first_chunk = sc.chunk_size[0] if isinstance(sc.chunk_size, (list, tuple)) else sc.chunk_size
     shift = max(0, (model._mel_frames_per_encoder_frame() * chunk_size - int(first_chunk)) * 160)
+    if flush_frames > 0:
+        audios = F.pad(audios, (0, flush_frames * spf))
+        audio_lens = audio_lens + flush_frames * spf
     n_samples = [int(x) for x in audio_lens.tolist()]
     # Frames the offline encoder would produce, so the two paths return the same
     # lengths and the caller cannot tell them apart structurally.

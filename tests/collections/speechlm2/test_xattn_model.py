@@ -762,7 +762,7 @@ def test_streaming_encode_swaps_in_the_cache_aware_encoder_and_is_refused_for_wi
     calls = []
     real = m.encode_frames
 
-    def fake_streaming(model, audios, audio_lens, cs):
+    def fake_streaming(model, audios, audio_lens, cs, flush_frames=0):
         calls.append(cs)
         return real(audios, audio_lens, cs)  # same frames, so the decode must be unchanged
 
