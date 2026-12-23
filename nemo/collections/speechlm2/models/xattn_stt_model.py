@@ -24,6 +24,7 @@ Enable with a ``model.xattn`` block::
     model:
       xattn: {layers: null, every: 4, heads: 16, num_rel: 8, zero_init: out, left_chunks: 0, lr_mult: 1.0}
 """
+import os
 from contextlib import contextmanager
 from typing import List, Optional, Tuple, Union
 
@@ -392,6 +393,25 @@ class XAttnSTTModel(ScriptSTTModel):
             if hasattr(self, "_select_vocab_for_chunk"):
                 self._select_vocab_for_chunk(cs)
             frames = streaming_encode_frames(self, audios, audio_lens, cs)
+            if os.environ.get("XATTN_ENC_DIFF"):  # TEMPORARY diagnostic: streaming vs one-shot masked frames
+                off = self.encode_frames(audios, audio_lens, cs)
+                self._set_encoder_att_context(cs, recompute_streaming=True)
+                for b in range(min(2, len(off))):
+                    n = min(off[b].shape[0], frames[b].shape[0])
+                    errs = [
+                        round(
+                            ((frames[b][i : i + cs] - off[b][i : i + cs]).norm() / off[b][i : i + cs].norm()).item(), 3
+                        )
+                        for i in range(0, n - cs + 1, cs)
+                    ]
+                    logging.warning(
+                        "ENCDIFF cs=%d utt=%d frames(stream/off)=%d/%d per-chunk rel err=%s",
+                        cs,
+                        b,
+                        frames[b].shape[0],
+                        off[b].shape[0],
+                        errs[:12],
+                    )
         else:
             frames = self.encode_frames(audios, audio_lens, cs)
         force_ws = self.core_cfg.force_word_start if force_word_start is None else bool(force_word_start)
