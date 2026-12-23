@@ -396,6 +396,9 @@ class XAttnSTTModel(ScriptSTTModel):
             if os.environ.get("XATTN_ENC_DIFF"):  # TEMPORARY diagnostic: streaming vs one-shot masked frames
                 off = self.encode_frames(audios, audio_lens, cs)
                 self._set_encoder_att_context(cs, recompute_streaming=True)
+                for b in range(len(off)):  # TEMPORARY: XATTN_ENC_MIX=k keeps the first k chunks' OFFLINE frames
+                    k = int(os.environ.get("XATTN_ENC_MIX", "0")) * cs
+                    frames[b] = torch.cat([off[b][:k], frames[b][k:]], 0)[: frames[b].shape[0]]
                 for b in range(min(2, len(off))):
                     n = min(off[b].shape[0], frames[b].shape[0])
                     errs = [

@@ -280,6 +280,7 @@ _CAP="$(printf '%s' "${CFG_OVERRIDES:-}" | sed -n 's/.*full_context_max_decode_f
 [[ "${STATE_MACHINE:-}"    == "1" ]] && DECODE_LABEL="${DECODE_LABEL}_sm"
 [[ "${STREAMING_ENCODE:-}" == "1" ]] && DECODE_LABEL="${DECODE_LABEL}_se"
 [[ "${USE_LAST}" == "1" ]] && DECODE_LABEL="${DECODE_LABEL}_last"
+[[ -n "${DIAG_TAG:-}" ]] && DECODE_LABEL="${DECODE_LABEL}_${DIAG_TAG}"   # ad-hoc diagnostic runs must not share a results dir
 [[ "${RUN_AVERAGING}" != "1" && "${USE_LAST}" != "1" ]] && DECODE_LABEL="${DECODE_LABEL}_single"
 
 # ---------------------------------------------------------------------------
